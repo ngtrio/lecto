@@ -66,8 +66,18 @@ impl Default for ReaderPrefs {
             line_height: 1.78,
             layout: "single".to_string(),
             margin: "medium".to_string(),
-            default_bilingual_mode: "mask".to_string(),
+            default_bilingual_mode: "dual".to_string(),
         }
+    }
+}
+
+impl ReaderPrefs {
+    fn normalize(&mut self) {
+        self.default_bilingual_mode = match self.default_bilingual_mode.as_str() {
+            "original" | "dual" | "translated" => self.default_bilingual_mode.clone(),
+            "mask" => "dual".to_string(),
+            _ => "original".to_string(),
+        };
     }
 }
 
@@ -452,7 +462,9 @@ pub async fn update_me(
     tag = "settings"
 )]
 pub async fn get_reader_prefs(AuthUser(user): AuthUser) -> AppResult<Json<ReaderPrefs>> {
-    let prefs: ReaderPrefs = serde_json::from_value(user.reader_prefs_json).unwrap_or_default();
+    let mut prefs: ReaderPrefs =
+        serde_json::from_value(user.reader_prefs_json).unwrap_or_default();
+    prefs.normalize();
     Ok(Json(prefs))
 }
 
@@ -466,8 +478,9 @@ pub async fn get_reader_prefs(AuthUser(user): AuthUser) -> AppResult<Json<Reader
 pub async fn update_reader_prefs(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Json(prefs): Json<ReaderPrefs>,
+    Json(mut prefs): Json<ReaderPrefs>,
 ) -> AppResult<Json<ReaderPrefs>> {
+    prefs.normalize();
     let mut active: users::ActiveModel = user.into();
     active.reader_prefs_json = Set(serde_json::to_value(&prefs)
         .map_err(|e| AppError::internal(format!("序列化偏好失败: {e}")))?);

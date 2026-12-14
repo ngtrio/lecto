@@ -25,7 +25,6 @@ import { useUiStore } from '@/stores/uiStore';
 const MODE_LABELS: Record<string, string> = {
   original: '纯原文',
   dual: '逐段双语',
-  mask: '遮罩双语',
   translated: '纯译文',
 };
 

@@ -56,13 +56,18 @@ impl Default for ReadingStateDto {
 
 impl From<user_book_states::Model> for ReadingStateDto {
     fn from(m: user_book_states::Model) -> Self {
+        let bilingual_mode = match m.bilingual_mode.as_str() {
+            "original" | "dual" | "translated" => m.bilingual_mode,
+            "mask" => "dual".to_string(),
+            _ => "original".to_string(),
+        };
         Self {
             status: m.status,
             locator_cfi: m.locator_cfi,
             spine_href: m.spine_href,
             progression: m.progression,
             total_progression: m.total_progression,
-            bilingual_mode: m.bilingual_mode,
+            bilingual_mode,
             last_read_at: m.last_read_at,
         }
     }
@@ -1072,7 +1077,7 @@ pub async fn upsert_reading_state(
         }
     }
     if let Some(bm) = req.bilingual_mode.as_deref() {
-        if !matches!(bm, "original" | "dual" | "mask" | "translated") {
+        if !matches!(bm, "original" | "dual" | "translated") {
             return Err(AppError::BadRequest("无效的双语模式".to_string()));
         }
     }

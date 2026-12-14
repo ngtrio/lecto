@@ -58,7 +58,6 @@ interface ReaderStoreState {
   bookId: string | null;
   immersive: boolean;
   bilingualMode: BilingualMode;
-  maskRevealAll: boolean;
   activeDrawer: ReaderDrawerTab | null;
   highlightColorFilter: 'all' | HighlightColor;
   highlightSearch: string;
@@ -74,8 +73,6 @@ interface ReaderStoreState {
   setImmersive: (immersive: boolean) => void;
   toggleImmersive: () => void;
   setBilingualMode: (mode: BilingualMode) => void;
-  setMaskRevealAll: (reveal: boolean) => void;
-  toggleMaskRevealAll: () => void;
   setActiveDrawer: (drawer: ReaderDrawerTab | null) => void;
   toggleDrawer: (drawer: ReaderDrawerTab) => void;
   setHighlightColorFilter: (color: 'all' | HighlightColor) => void;
@@ -97,7 +94,6 @@ export const useReaderStore = create<ReaderStoreState>((set) => ({
   bookId: null,
   immersive: false,
   bilingualMode: 'original',
-  maskRevealAll: false,
   activeDrawer: null,
   highlightColorFilter: 'all',
   highlightSearch: '',
@@ -114,7 +110,6 @@ export const useReaderStore = create<ReaderStoreState>((set) => ({
       bookId,
       immersive: false,
       bilingualMode: initialMode,
-      maskRevealAll: false,
       activeDrawer: null,
       highlightColorFilter: 'all',
       highlightSearch: '',
@@ -128,13 +123,7 @@ export const useReaderStore = create<ReaderStoreState>((set) => ({
 
   setImmersive: (immersive) => set({ immersive }),
   toggleImmersive: () => set((s) => ({ immersive: !s.immersive })),
-  setBilingualMode: (bilingualMode) =>
-    set((s) => ({
-      bilingualMode,
-      maskRevealAll: bilingualMode === 'mask' ? s.maskRevealAll : false,
-    })),
-  setMaskRevealAll: (maskRevealAll) => set({ maskRevealAll }),
-  toggleMaskRevealAll: () => set((s) => ({ maskRevealAll: !s.maskRevealAll })),
+  setBilingualMode: (bilingualMode) => set({ bilingualMode }),
   setActiveDrawer: (activeDrawer) => set({ activeDrawer }),
   toggleDrawer: (drawer) =>
     set((s) => ({

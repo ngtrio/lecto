@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  countReadableUnits,
   extractBlocksFromDocument,
   extractBlocksFromHtml,
   matchTranslatedBlocks,
@@ -273,5 +274,21 @@ describe('EPUB 3 pagebreak and hidden metadata handling', () => {
     expect(css).toContain('[*|type~="pagebreak"]');
     expect(css).toContain('display: none !important');
     expect(css).toContain('clear: both !important');
+  });
+
+  it('counts readable words/CJK characters accurately across languages', () => {
+    const en = countReadableUnits([
+      'Introduction to the first edition',
+      "The poor will be always with us: this much we can learn from popular wisdom.",
+    ]);
+    expect(en.unit).toBe('词');
+    expect(en.perBlock).toEqual([5, 15]);
+    expect(en.prefix).toEqual([5, 20]);
+    expect(en.total).toBe(20);
+
+    const zh = countReadableUnits(['第一版导言', '穷人将永远与我们同在。']);
+    expect(zh.unit).toBe('字');
+    expect(zh.perBlock).toEqual([5, 10]);
+    expect(zh.total).toBe(15);
   });
 });

@@ -135,8 +135,6 @@ const CHILD_MOUNT_TAGS = new Set([
   'blockquote',
 ]);
 
-const boundMaskDocs = new WeakSet<Document>();
-
 export function buildReaderStylesheet(prefs: TypographyPrefs): string {
   const t = READER_THEMES[prefs.theme] ?? READER_THEMES.paper;
   const fontStack = READER_FONT_STACKS[prefs.font] ?? READER_FONT_STACKS.serif;
@@ -196,7 +194,7 @@ body [epub\\:type~="pagebreak"] {
 
 /* ================================================================
    Isolated Non-Destructive Bilingual Layer (<lecto-tr>)
-   Pure CSS 4-mode state machine driven by html[data-lecto-mode]
+   Pure CSS 3-mode state machine driven by html[data-lecto-mode]
    ================================================================ */
 lecto-tr[${LECTO_TR_ATTR}="1"] {
   display: none;
@@ -237,67 +235,7 @@ html[data-lecto-mode="dual"] lecto-tr[${LECTO_TR_ATTR}="1"][data-loading="1"] {
   border-left: 2px solid var(--lecto-border) !important;
 }
 
-/* Mode 3: mask (blur until tapped, or global mask reveal) */
-html[data-lecto-mode="mask"] lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"],
-html[data-lecto-mode="mask"] lecto-tr[${LECTO_TR_ATTR}="1"][data-loading="1"] {
-  display: block !important;
-  position: relative;
-  font-size: calc(var(--lecto-font-size) * var(--lecto-tr-scale)) !important;
-  line-height: 1.68 !important;
-  color: var(--lecto-tr) !important;
-  margin: 0.32em 0 1.05em 0 !important;
-  padding: 6px 11px !important;
-  border-radius: 6px;
-  background: var(--lecto-subtle);
-  cursor: pointer;
-  transition: background 0.16s ease, border-color 0.16s ease;
-}
-
-html[data-lecto-mode="mask"]:not([data-lecto-mask-all="1"]) lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"]:not([data-revealed="1"]) .lecto-tr-inner {
-  display: block;
-  filter: blur(5.5px);
-  opacity: 0.56;
-  transition: filter 0.16s ease, opacity 0.16s ease;
-}
-
-html[data-lecto-mode="mask"]:not([data-lecto-mask-all="1"]) lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"]:not([data-revealed="1"]):hover .lecto-tr-inner {
-  filter: blur(4px);
-  opacity: 0.72;
-}
-
-html[data-lecto-mode="mask"]:not([data-lecto-mask-all="1"]) lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"]:not([data-revealed="1"])::after {
-  content: "轻点揭晓译文";
-  position: absolute;
-  right: 9px;
-  top: 50%;
-  transform: translateY(-50%);
-  font-family: "Inter", -apple-system, "PingFang SC", sans-serif;
-  font-size: 11px;
-  line-height: 1.3;
-  color: var(--lecto-muted);
-  background: var(--lecto-surface);
-  border: 1px solid var(--lecto-border);
-  border-radius: 99px;
-  padding: 2px 7px;
-  opacity: 0.9;
-  pointer-events: none;
-}
-
-html[data-lecto-mode="mask"] lecto-tr[${LECTO_TR_ATTR}="1"][data-revealed="1"],
-html[data-lecto-mode="mask"][data-lecto-mask-all="1"] lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"] {
-  background: transparent;
-  padding: 0 0 0 11px !important;
-  border-radius: 0;
-  border-left: 2px solid var(--lecto-accent) !important;
-}
-
-html[data-lecto-mode="mask"] lecto-tr[${LECTO_TR_ATTR}="1"][data-revealed="1"] .lecto-tr-inner,
-html[data-lecto-mode="mask"][data-lecto-mask-all="1"] lecto-tr[${LECTO_TR_ATTR}="1"][data-has-text="1"] .lecto-tr-inner {
-  filter: none;
-  opacity: 1;
-}
-
-/* Mode 4: translated (hide original text cleanly, elevate translation to primary ink) */
+/* Mode 3: translated (hide original text cleanly, elevate translation to primary ink) */
 html[data-lecto-mode="translated"] [${LECTO_BLOCK_ATTR}][data-lecto-mount="sibling"][data-lecto-has-tr="1"],
 html[data-lecto-mode="translated"] [${LECTO_BLOCK_ATTR}][data-lecto-mount="sibling"][data-lecto-loading="1"] {
   display: none !important;
@@ -382,16 +320,11 @@ export function setDocumentBilingualMode(doc: Document, mode: BilingualMode): vo
   doc.documentElement.setAttribute('data-lecto-mode', mode);
 }
 
-export function setDocumentMaskRevealAll(doc: Document, revealAll: boolean): void {
-  doc.documentElement.setAttribute('data-lecto-mask-all', revealAll ? '1' : '0');
-}
-
 function createPlaceholderNode(doc: Document, blockIndex: number, tag: string): HTMLElement {
   const tr = doc.createElement('lecto-tr');
   tr.setAttribute(LECTO_TR_ATTR, '1');
   tr.setAttribute('data-block-index', String(blockIndex));
   tr.setAttribute('data-lecto-tag', tag);
-  tr.setAttribute('data-revealed', '0');
   tr.setAttribute('data-has-text', '0');
   tr.setAttribute('data-loading', '0');
 
@@ -422,7 +355,6 @@ function createPlaceholderNode(doc: Document, blockIndex: number, tag: string): 
 export function mountBilingualPlaceholders(
   doc: Document,
   blocks: ExtractedBlock[],
-  onMaskToggle?: () => void,
 ): void {
   for (const blk of blocks) {
     const el = blk.element;
@@ -443,30 +375,6 @@ export function mountBilingualPlaceholders(
     } else {
       el.insertAdjacentElement('afterend', tr);
     }
-  }
-
-  if (!boundMaskDocs.has(doc)) {
-    boundMaskDocs.add(doc);
-    doc.addEventListener(
-      'click',
-      (e) => {
-        const target = e.target as Element | null;
-        const tr = target?.closest?.(`lecto-tr[${LECTO_TR_ATTR}="1"]`) as HTMLElement | null;
-        if (!tr) return;
-        const mode = doc.documentElement.getAttribute('data-lecto-mode');
-        if (mode !== 'mask') return;
-        if (tr.getAttribute('data-has-text') !== '1') return;
-
-        e.preventDefault();
-        e.stopPropagation();
-
-        // If global reveal is on, clicking a block still toggles its individual state cleanly
-        const cur = tr.getAttribute('data-revealed') === '1';
-        tr.setAttribute('data-revealed', cur ? '0' : '1');
-        onMaskToggle?.();
-      },
-      true,
-    );
   }
 }
 
@@ -499,7 +407,6 @@ export function clearChapterTranslationsInDoc(doc: Document, blocks: ExtractedBl
     if (inner) inner.textContent = '';
     tr.setAttribute('data-has-text', '0');
     tr.setAttribute('data-loading', '0');
-    tr.setAttribute('data-revealed', '0');
     tr.removeAttribute('data-just-arrived');
   }
 }

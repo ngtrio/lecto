@@ -357,3 +357,41 @@ export function matchTranslatedBlocks(
 
   return matched;
 }
+
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const WORD_RUN_RE = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
+
+/**
+ * Counts human-readable units per block across a chapter:
+ * - CJK characters count as 1 unit each;
+ * - Latin/Cyrillic/etc. alphanumeric runs count as 1 word each.
+ * Selects `'字'` when CJK makes up >= 30% of chapter content, otherwise `'词'`.
+ */
+export function countReadableUnits(texts: string[]): {
+  total: number;
+  unit: '词' | '字';
+  perBlock: number[];
+  prefix: number[];
+} {
+  const perBlock: number[] = new Array(texts.length);
+  const prefix: number[] = new Array(texts.length);
+  let totalCjk = 0;
+  let totalWords = 0;
+  let running = 0;
+
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i];
+    const cjk = t.match(CJK_CHAR_RE)?.length ?? 0;
+    const nonCjk = cjk > 0 ? t.replace(CJK_CHAR_RE, ' ') : t;
+    const words = nonCjk.match(WORD_RUN_RE)?.length ?? 0;
+    const count = cjk + words;
+    totalCjk += cjk;
+    totalWords += words;
+    running += count;
+    perBlock[i] = count;
+    prefix[i] = running;
+  }
+
+  const unit: '词' | '字' = totalCjk * 10 >= running * 3 && totalCjk > 0 ? '字' : '词';
+  return { total: running, unit, perBlock, prefix };
+}

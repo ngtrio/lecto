@@ -18,8 +18,6 @@ import {
   ChevronRight,
   Copy,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   Languages,
   List,
@@ -79,14 +77,12 @@ const COLOR_KEYS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink', 'purple
 const MODE_OPTIONS: Array<{ id: BilingualMode; label: string; keyHint: string }> = [
   { id: 'original', label: '原文', keyHint: '1' },
   { id: 'dual', label: '双语', keyHint: '2' },
-  { id: 'mask', label: '遮罩', keyHint: '3' },
-  { id: 'translated', label: '译文', keyHint: '4' },
+  { id: 'translated', label: '译文', keyHint: '3' },
 ];
 
 const MODE_LABELS: Record<BilingualMode, string> = {
   original: '纯原文',
   dual: '逐段双语',
-  mask: '遮罩双语',
   translated: '纯译文',
 };
 
@@ -101,7 +97,8 @@ const DEFAULT_PREFS: ReaderPrefs = {
 };
 
 function toBilingualMode(raw: string | null | undefined): BilingualMode {
-  if (raw === 'dual' || raw === 'mask' || raw === 'translated' || raw === 'original') {
+  if (raw === 'dual' || raw === 'mask') return 'dual';
+  if (raw === 'translated' || raw === 'original') {
     return raw;
   }
   return 'original';
@@ -246,7 +243,6 @@ export function ReaderPage() {
   // Zustand store slices
   const immersive = useReaderStore((s) => s.immersive);
   const bilingualMode = useReaderStore((s) => s.bilingualMode);
-  const maskRevealAll = useReaderStore((s) => s.maskRevealAll);
   const activeDrawer = useReaderStore((s) => s.activeDrawer);
   const highlightColorFilter = useReaderStore((s) => s.highlightColorFilter);
   const highlightSearch = useReaderStore((s) => s.highlightSearch);
@@ -268,6 +264,26 @@ export function ReaderPage() {
   const [trOpacity, setTrOpacity] = useState(0.88);
   const [scrubberDragging, setScrubberDragging] = useState(false);
   const [scrubberValue, setScrubberValue] = useState(0);
+  const [footerMetricMode, setFooterMetricMode] = useState<'page' | 'words' | 'book'>(() => {
+    try {
+      const saved = window.localStorage.getItem('lecto_reader_footer_metric');
+      if (saved === 'page' || saved === 'words' || saved === 'book') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'page';
+  });
+  const cycleFooterMetric = useCallback(() => {
+    setFooterMetricMode((prev) => {
+      const next = prev === 'page' ? 'words' : prev === 'words' ? 'book' : 'page';
+      try {
+        window.localStorage.setItem('lecto_reader_footer_metric', next);
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportMarkdown, setExportMarkdown] = useState('');
   const [exportLoading, setExportLoading] = useState(false);
@@ -572,14 +588,6 @@ export function ReaderPage() {
     [loadCachedChapterTranslations, persistReadingState],
   );
 
-  const handleToggleMaskRevealAll = useCallback(() => {
-    const store = useReaderStore.getState();
-    if (store.bilingualMode !== 'mask') return;
-    const next = !store.maskRevealAll;
-    store.setMaskRevealAll(next);
-    adapterRef.current?.setMaskRevealAll(next);
-  }, []);
-
   const recordUndoSnapshot = useCallback(() => {
     const cur = latestLocatorRef.current;
     if (!cur || (!cur.cfi && !cur.spineHref)) return;
@@ -681,15 +689,7 @@ export function ReaderPage() {
         void handleSetBilingualMode('dual');
       } else if (key === '3') {
         e.preventDefault();
-        void handleSetBilingualMode('mask');
-      } else if (key === '4') {
-        e.preventDefault();
         void handleSetBilingualMode('translated');
-      } else if (key === 'm' || key === 'M') {
-        if (store.bilingualMode === 'mask') {
-          e.preventDefault();
-          handleToggleMaskRevealAll();
-        }
       } else if (key === 't' || key === 'T') {
         e.preventDefault();
         store.toggleImmersive();
@@ -721,12 +721,7 @@ export function ReaderPage() {
         void adapterRef.current?.next();
       }
     },
-    [
-      closeSelection,
-      exportModalOpen,
-      handleSetBilingualMode,
-      handleToggleMaskRevealAll,
-    ],
+    [closeSelection, exportModalOpen, handleSetBilingualMode],
   );
 
   const shortcutHandlerRef = useRef(handleShortcutKeyDown);
@@ -1226,6 +1221,46 @@ export function ReaderPage() {
     (hasPrevChapter || hasNextChapter) &&
     ((currentLocator?.progression ?? 0) >= 0.85 || !immersive);
   const totalPct = Math.round((currentLocator?.totalProgression ?? 0) * 100);
+  const chapterPct = Math.round((currentLocator?.progression ?? 0) * 100);
+  const chapterPageText =
+    currentLocator?.chapterPage != null && currentLocator?.chapterPages != null
+      ? `第 ${currentLocator.chapterPage}/${currentLocator.chapterPages} 页`
+      : `本章 ${chapterPct}%`;
+  const printPageCompact = currentLocator?.printPage ? `p.${currentLocator.printPage}` : null;
+  const printPageFull = currentLocator?.printPage
+    ? /^\d+$/.test(currentLocator.printPage) &&
+      currentLocator.printPageTotal &&
+      /^\d+$/.test(currentLocator.printPageTotal)
+      ? `纸书 p.${currentLocator.printPage}/${currentLocator.printPageTotal}`
+      : `纸书 p.${currentLocator.printPage}`
+    : null;
+  const chapterWordsText =
+    currentLocator && currentLocator.chapterTotalCount > 0
+      ? `${currentLocator.chapterReadCount.toLocaleString()}/${currentLocator.chapterTotalCount.toLocaleString()} ${currentLocator.chapterCountUnit}`
+      : null;
+  const chapterTimeText =
+    currentLocator?.chapterMinutesLeft === 0
+      ? '本章已读完'
+      : currentLocator?.chapterMinutesLeft != null
+        ? `约剩 ${currentLocator.chapterMinutesLeft} 分钟`
+        : null;
+  const locationText =
+    currentLocator?.locationCurrent != null && currentLocator?.locationTotal != null
+      ? `位置 ${currentLocator.locationCurrent}/${currentLocator.locationTotal}`
+      : null;
+  const immersiveRightLabel =
+    footerMetricMode === 'words' && chapterWordsText
+      ? [chapterWordsText, chapterTimeText].filter(Boolean).join(' · ')
+      : footerMetricMode === 'book'
+        ? [MODE_LABELS[bilingualMode], locationText, `${totalPct}%`].filter(Boolean).join(' · ')
+        : [chapterPageText, printPageCompact, `${totalPct}%`].filter(Boolean).join(' · ');
+  const footerMetaRight = [
+    chapterWordsText ? `本章 ${chapterWordsText}` : null,
+    chapterTimeText,
+    locationText,
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const scrubberPct = Math.round(scrubberValue / 10);
   const scrubberPreviewChapter = useMemo(() => {
     if (!spineHrefs.length) return currentLocator?.chapterTitle || '';
@@ -1319,7 +1354,7 @@ export function ReaderPage() {
             </div>
           </div>
 
-          {/* Center (Desktop): 4-Mode Bilingual Segmented Control + Mask Reveal All */}
+          {/* Center (Desktop): 3-Mode Bilingual Segmented Control */}
           {!isMobile && (
             <div className="flex items-center gap-2">
               <div
@@ -1353,34 +1388,6 @@ export function ReaderPage() {
                   );
                 })}
               </div>
-
-              {bilingualMode === 'mask' && (
-                <button
-                  type="button"
-                  onClick={handleToggleMaskRevealAll}
-                  title="切换全部遮罩展开/收起 (快捷键 M)"
-                  className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors"
-                  style={{
-                    backgroundColor: maskRevealAll
-                      ? 'var(--r-accent-soft)'
-                      : 'var(--r-surface)',
-                    borderColor: maskRevealAll ? 'var(--r-accent)' : 'var(--r-border)',
-                    color: maskRevealAll ? 'var(--r-accent)' : 'var(--r-tr)',
-                  }}
-                >
-                  {maskRevealAll ? (
-                    <>
-                      <EyeOff className="h-3.5 w-3.5" />
-                      恢复遮罩
-                    </>
-                  ) : (
-                    <>
-                      <Eye className="h-3.5 w-3.5" />
-                      全部展开
-                    </>
-                  )}
-                </button>
-              )}
             </div>
           )}
 
@@ -1473,11 +1480,11 @@ export function ReaderPage() {
           </div>
         </div>
 
-        {/* Mobile Second Row: Full-Width 4-Mode Segmented Control */}
+        {/* Mobile Second Row: Full-Width 3-Mode Segmented Control */}
         {isMobile && (
           <div className="flex items-center gap-1.5 px-3 pb-2">
             <div
-              className="grid flex-1 grid-cols-4 gap-0.5 rounded-[9px] border p-[2.5px]"
+              className="grid flex-1 grid-cols-3 gap-0.5 rounded-[9px] border p-[2.5px]"
               style={{
                 backgroundColor: 'var(--r-subtle)',
                 borderColor: 'var(--r-border)',
@@ -1506,22 +1513,6 @@ export function ReaderPage() {
                 );
               })}
             </div>
-            {bilingualMode === 'mask' && (
-              <button
-                type="button"
-                onClick={handleToggleMaskRevealAll}
-                className="shrink-0 rounded-lg border px-2 py-1 text-[11px] font-medium"
-                style={{
-                  backgroundColor: maskRevealAll
-                    ? 'var(--r-accent-soft)'
-                    : 'var(--r-surface)',
-                  borderColor: maskRevealAll ? 'var(--r-accent)' : 'var(--r-border)',
-                  color: maskRevealAll ? 'var(--r-accent)' : 'var(--r-tr)',
-                }}
-              >
-                {maskRevealAll ? '收起' : '全展'}
-              </button>
-            )}
           </div>
         )}
       </header>
@@ -1712,22 +1703,34 @@ export function ReaderPage() {
       )}
 
       {/* ================================================================
-          MINIMAL SUBTLE FOOTER IN IMMERSIVE MODE
+          MINIMAL SUBTLE FOOTER IN IMMERSIVE MODE (tap right readout to cycle)
          ================================================================ */}
       {showImmersiveFooter && (
         <div
-          className="pointer-events-none absolute inset-x-5 bottom-2 z-20 flex items-center justify-between text-[11px] transition-opacity duration-200"
+          className="pointer-events-none absolute inset-x-5 bottom-2 z-20 flex items-center justify-between gap-3 text-[11px] transition-opacity duration-200"
           style={{
             color: 'var(--r-muted)',
-            opacity: immersive ? 0.72 : 0,
+            opacity: immersive ? 0.78 : 0,
           }}
         >
-          <span className="max-w-[60%] truncate">
+          <span className="max-w-[52%] truncate">
             {currentLocator?.chapterTitle || bookDetail?.title || ''}
           </span>
-          <span className="shrink-0 tabular-nums">
-            {MODE_LABELS[bilingualMode]} · {totalPct}%
-          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              cycleFooterMetric();
+            }}
+            title="轻点切换：页码 / 字数与时长 / 全书位置"
+            className="shrink-0 rounded px-1 py-0.5 tabular-nums transition-opacity hover:opacity-100"
+            style={{
+              color: 'var(--r-muted)',
+              pointerEvents: immersive ? 'auto' : 'none',
+            }}
+          >
+            {immersiveRightLabel}
+          </button>
         </div>
       )}
 
@@ -1744,68 +1747,81 @@ export function ReaderPage() {
           pointerEvents: immersive ? 'none' : 'auto',
         }}
       >
-        <div className="relative mx-auto flex max-w-[780px] items-center gap-2.5">
-          {/* Scrubber Live Preview Bubble */}
-          {scrubberDragging && (
-            <div
-              className="pointer-events-none absolute -top-11 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border px-3 py-1 text-[11.5px] shadow-md"
-              style={{
-                backgroundColor: 'var(--r-surface)',
-                borderColor: 'var(--r-border)',
-                color: 'var(--r-ink)',
-              }}
-            >
-              {scrubberPreviewChapter} · <strong>{scrubberPct}%</strong>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => void adapterRef.current?.prevChapter()}
-            disabled={(currentLocator?.sectionIndex ?? 0) <= 0}
-            className="shrink-0 rounded-md px-2 py-1 text-[12px] transition-colors hover:bg-[var(--r-subtle)] disabled:opacity-35"
-            style={{ color: 'var(--r-tr)' }}
-          >
-            上一章
-          </button>
-
-          <input
-            type="range"
-            min={0}
-            max={1000}
-            value={scrubberValue}
-            aria-label="全书阅读进度"
-            onPointerDown={() => setScrubberDragging(true)}
-            onChange={(e) => setScrubberValue(Number(e.target.value))}
-            onPointerUp={() => {
-              setScrubberDragging(false);
-              void handleJumpWithUndo({ fraction: scrubberValue / 1000 });
-            }}
-            onKeyUp={() => {
-              void handleJumpWithUndo({ fraction: scrubberValue / 1000 });
-            }}
-            className="h-1.5 flex-1 cursor-pointer accent-[var(--r-accent)]"
-          />
-
-          <span
-            className="min-w-[44px] text-right text-[12px] tabular-nums"
+        <div className="mx-auto max-w-[780px]">
+          <div
+            className="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] tabular-nums"
             style={{ color: 'var(--r-muted)' }}
           >
-            {scrubberDragging ? scrubberPct : totalPct}%
-          </span>
+            <span className="min-w-0 truncate">
+              {[currentLocator?.chapterTitle || bookDetail?.title || '', chapterPageText, printPageFull]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+            {footerMetaRight && <span className="shrink-0">{footerMetaRight}</span>}
+          </div>
+          <div className="relative flex items-center gap-2.5">
+            {/* Scrubber Live Preview Bubble */}
+            {scrubberDragging && (
+              <div
+                className="pointer-events-none absolute -top-12 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border px-3 py-1 text-[11.5px] shadow-md"
+                style={{
+                  backgroundColor: 'var(--r-surface)',
+                  borderColor: 'var(--r-border)',
+                  color: 'var(--r-ink)',
+                }}
+              >
+                {scrubberPreviewChapter} · <strong>{scrubberPct}%</strong>
+              </div>
+            )}
 
-          <button
-            type="button"
-            onClick={() => void adapterRef.current?.nextChapter()}
-            disabled={
-              currentLocator != null &&
-              currentLocator.sectionIndex >= currentLocator.sectionCount - 1
-            }
-            className="shrink-0 rounded-md px-2 py-1 text-[12px] transition-colors hover:bg-[var(--r-subtle)] disabled:opacity-35"
-            style={{ color: 'var(--r-tr)' }}
-          >
-            下一章
-          </button>
+            <button
+              type="button"
+              onClick={() => void adapterRef.current?.prevChapter()}
+              disabled={(currentLocator?.sectionIndex ?? 0) <= 0}
+              className="shrink-0 rounded-md px-2 py-1 text-[12px] transition-colors hover:bg-[var(--r-subtle)] disabled:opacity-35"
+              style={{ color: 'var(--r-tr)' }}
+            >
+              上一章
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              value={scrubberValue}
+              aria-label="全书阅读进度"
+              onPointerDown={() => setScrubberDragging(true)}
+              onChange={(e) => setScrubberValue(Number(e.target.value))}
+              onPointerUp={() => {
+                setScrubberDragging(false);
+                void handleJumpWithUndo({ fraction: scrubberValue / 1000 });
+              }}
+              onKeyUp={() => {
+                void handleJumpWithUndo({ fraction: scrubberValue / 1000 });
+              }}
+              className="h-1.5 flex-1 cursor-pointer accent-[var(--r-accent)]"
+            />
+
+            <span
+              className="min-w-[44px] text-right text-[12px] tabular-nums"
+              style={{ color: 'var(--r-muted)' }}
+            >
+              {scrubberDragging ? scrubberPct : totalPct}%
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void adapterRef.current?.nextChapter()}
+              disabled={
+                currentLocator != null &&
+                currentLocator.sectionIndex >= currentLocator.sectionCount - 1
+              }
+              className="shrink-0 rounded-md px-2 py-1 text-[12px] transition-colors hover:bg-[var(--r-subtle)] disabled:opacity-35"
+              style={{ color: 'var(--r-tr)' }}
+            >
+              下一章
+            </button>
+          </div>
         </div>
       </footer>
 

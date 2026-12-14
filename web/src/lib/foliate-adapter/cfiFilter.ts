@@ -19,7 +19,7 @@ export function isLectoTrElement(node: Node | null): boolean {
 /**
  * Native NodeFilter passed to foliate-js `epubcfi.fromRange` and `epubcfi.toRange`.
  * Completely hides all injected `<lecto-tr data-lecto-tr="1">` nodes from child indexing
- * so CFIs calculated in dual/mask/translated modes are 100% identical to original-only DOM.
+ * so CFIs calculated in dual/translated modes are 100% identical to original-only DOM.
  */
 export function lectoCfiFilter(node: Node): number {
   return isLectoTrElement(node) ? FILTER_REJECT : FILTER_ACCEPT;

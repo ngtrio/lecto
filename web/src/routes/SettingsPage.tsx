@@ -59,11 +59,17 @@ export function SettingsPage({ user }: { user: UserDto }) {
     line_height: 1.78,
     layout: 'single',
     margin: 'medium',
-    default_bilingual_mode: 'mask',
+    default_bilingual_mode: 'dual',
   });
 
   useEffect(() => {
-    if (prefs) setDraftPrefs(prefs);
+    if (prefs) {
+      setDraftPrefs({
+        ...prefs,
+        default_bilingual_mode:
+          prefs.default_bilingual_mode === 'mask' ? 'dual' : prefs.default_bilingual_mode,
+      });
+    }
   }, [prefs]);
 
   // Personal AI Override form state
@@ -337,12 +343,11 @@ export function SettingsPage({ user }: { user: UserDto }) {
                 <label className="mb-1.5 block text-[12.5px] font-medium text-[var(--ink-secondary)]">
                   默认双语模式
                 </label>
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   {(
                     [
                       ['original', '纯原文'],
                       ['dual', '逐段双语'],
-                      ['mask', '遮罩揭晓'],
                       ['translated', '纯译文'],
                     ] as const
                   ).map(([m, lbl]) => (

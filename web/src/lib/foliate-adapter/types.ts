@@ -1,4 +1,4 @@
-export type BilingualMode = 'original' | 'dual' | 'mask' | 'translated';
+export type BilingualMode = 'original' | 'dual' | 'translated';
 export type ReaderTheme = 'paper' | 'sepia' | 'sage' | 'night';
 export type ReaderFont = 'serif' | 'sans' | 'kai';
 export type ReaderLayout = 'single' | 'two-col' | 'scroll';
@@ -43,6 +43,23 @@ export interface AdapterLocator {
   sectionCount: number;
   progression: number;
   totalProgression: number;
+  /** Paginated screen page within current chapter (1-indexed), null in scrolled mode */
+  chapterPage: number | null;
+  /** Total screen pages within current chapter, null in scrolled mode */
+  chapterPages: number | null;
+  /** Print-edition page label from EPUB 3 `page-list` (e.g. "2", "iv"), if present */
+  printPage: string | null;
+  /** Final print-edition page label in book's `page-list` (e.g. "131"), if present */
+  printPageTotal: string | null;
+  /** Current chapter read/total word or CJK-character progress */
+  chapterReadCount: number;
+  chapterTotalCount: number;
+  chapterCountUnit: '词' | '字';
+  /** Estimated reading minutes remaining in current chapter */
+  chapterMinutesLeft: number | null;
+  /** Kindle-style book location (1-indexed) */
+  locationCurrent: number | null;
+  locationTotal: number | null;
 }
 
 export interface ChapterLoadMeta {

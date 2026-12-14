@@ -16,9 +16,8 @@ import {
   READER_THEMES,
   setChapterSkeletonLoading,
   setDocumentBilingualMode,
-  setDocumentMaskRevealAll,
 } from './bilingualLayer';
-import { extractBlocksFromDocument } from './blockExtractor';
+import { countReadableUnits, extractBlocksFromDocument } from './blockExtractor';
 import {
   extractTextQuoteContext,
   filteredCfiToRange,
@@ -67,6 +66,12 @@ export function normalizeRelHref(raw: string): string {
     // Keep raw string if malformed percent-encoding
   }
   return normalizePathSegments(decoded);
+}
+
+function normalizePrintPageLabel(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^(?:page|p\.?)\s*/i, '').trim();
+  return cleaned || null;
 }
 
 function drawSemanticHighlight(
@@ -122,19 +127,23 @@ export class FoliateAdapter {
 
   private typography: TypographyPrefs = { ...DEFAULT_TYPOGRAPHY };
   private bilingualMode: BilingualMode = 'original';
-  private maskRevealAll = false;
 
   // Bidirectional OPF-relative spineHref <-> section index maps
   private sectionIndexToSpineHref: string[] = [];
   private spineHrefToSectionIndex = new Map<string, number>();
   private foliateIdToSpineHref = new Map<string, string>();
   private sectionTitles = new Map<string, string>();
+  private printPageTotal: string | null = null;
 
   // Currently loaded section state
   private activeSectionIndex = -1;
   private activeSpineHref = '';
   private activeDoc: Document | null = null;
   private activeBlocks: ExtractedBlock[] = [];
+  private activeChapterUnitPerBlock: number[] = [];
+  private activeChapterUnitPrefix: number[] = [];
+  private activeChapterTotalUnits = 0;
+  private activeChapterUnitLabel: '词' | '字' = '词';
   private lastLocator: AdapterLocator | null = null;
 
   // Cached chapter translations & loading flags keyed by normalized OPF-relative spineHref
@@ -288,6 +297,19 @@ export class FoliateAdapter {
       }
     };
     if (book.toc) walkToc(book.toc);
+
+    // Capture last print-edition page label if EPUB 3 `page-list` is present
+    const pageList = (book as unknown as { pageList?: FoliateTocItem[] }).pageList;
+    this.printPageTotal = null;
+    if (Array.isArray(pageList) && pageList.length > 0) {
+      for (let i = pageList.length - 1; i >= 0; i--) {
+        const cleaned = normalizePrintPageLabel(pageList[i]?.label);
+        if (cleaned) {
+          this.printPageTotal = cleaned;
+          break;
+        }
+      }
+    }
   }
 
   private toOpfSpineHref(href: string): string {
@@ -393,6 +415,9 @@ export class FoliateAdapter {
         fraction?: number;
         section?: { current: number; total: number };
         tocItem?: { label?: string; href?: string };
+        pageItem?: { label?: string; href?: string };
+        location?: { current?: number; next?: number; total?: number };
+        time?: { section?: number; total?: number };
         cfi?: string;
         range?: Range;
       }>,
@@ -417,7 +442,30 @@ export class FoliateAdapter {
       }
 
       const totalProgression = Math.max(0, Math.min(1, detail.fraction ?? 0));
-      const progression = this.computeSectionProgression();
+      const { progression, chapterPage, chapterPages } = this.computeSectionMetrics();
+      const printPage = normalizePrintPageLabel(detail.pageItem?.label);
+      const chapterTotalCount = this.activeChapterTotalUnits;
+      const chapterCountUnit = this.activeChapterUnitLabel;
+      const chapterReadCount = this.computeChapterReadCount(
+        detail.range,
+        progression,
+        chapterPage,
+        chapterPages,
+      );
+      const chapterMinutesLeft = this.computeChapterMinutesLeft(
+        chapterReadCount,
+        chapterTotalCount,
+        chapterCountUnit,
+        detail.time?.section,
+      );
+      const locTotal =
+        typeof detail.location?.total === 'number' && detail.location.total > 0
+          ? detail.location.total
+          : null;
+      const locCurrent =
+        locTotal !== null && typeof detail.location?.current === 'number'
+          ? Math.max(1, Math.min(locTotal, detail.location.current + 1))
+          : null;
 
       const locator: AdapterLocator = {
         cfi,
@@ -427,13 +475,27 @@ export class FoliateAdapter {
         sectionCount,
         progression,
         totalProgression,
+        chapterPage,
+        chapterPages,
+        printPage,
+        printPageTotal: this.printPageTotal,
+        chapterReadCount,
+        chapterTotalCount,
+        chapterCountUnit,
+        chapterMinutesLeft,
+        locationCurrent: locCurrent,
+        locationTotal: locTotal,
       };
       this.lastLocator = locator;
       this.callbacks.onRelocate?.(locator);
     }) as EventListener);
   }
 
-  private computeSectionProgression(): number {
+  private computeSectionMetrics(): {
+    progression: number;
+    chapterPage: number | null;
+    chapterPages: number | null;
+  } {
     const renderer = this.view?.renderer as unknown as {
       page?: number;
       pages?: number;
@@ -442,20 +504,98 @@ export class FoliateAdapter {
       viewSize?: number;
       scrolled?: boolean;
     } | null;
-    if (!renderer) return 0;
+    if (!renderer) {
+      return { progression: 0, chapterPage: null, chapterPages: null };
+    }
     if (renderer.scrolled) {
       const viewSize = renderer.viewSize ?? 0;
       const viewportSize = renderer.size ?? 0;
-      if (viewSize <= 0 || viewSize <= viewportSize + 8) return 1;
+      if (viewSize <= 0 || viewSize <= viewportSize + 8) {
+        return { progression: 1, chapterPage: null, chapterPages: null };
+      }
       const maxScroll = Math.max(1, viewSize - viewportSize);
-      return Math.max(0, Math.min(1, (renderer.start ?? 0) / maxScroll));
+      const progression = Math.max(0, Math.min(1, (renderer.start ?? 0) / maxScroll));
+      return { progression, chapterPage: null, chapterPages: null };
     }
     const pages = renderer.pages ?? 0;
     if (pages > 2) {
-      const page = renderer.page ?? 1;
-      return Math.max(0, Math.min(1, (page - 1) / Math.max(1, pages - 2)));
+      const chapterPages = Math.max(1, pages - 2);
+      const chapterPage = Math.max(1, Math.min(chapterPages, renderer.page ?? 1));
+      const progression =
+        chapterPages <= 1 ? 1 : Math.max(0, Math.min(1, (chapterPage - 1) / (chapterPages - 1)));
+      return { progression, chapterPage, chapterPages };
     }
-    return 0;
+    return { progression: 0, chapterPage: null, chapterPages: null };
+  }
+
+  private computeChapterReadCount(
+    range: Range | undefined,
+    progression: number,
+    chapterPage: number | null,
+    chapterPages: number | null,
+  ): number {
+    const total = this.activeChapterTotalUnits;
+    if (total <= 0) return 0;
+    if (
+      (chapterPage !== null && chapterPages !== null && chapterPage >= chapterPages) ||
+      progression >= 0.99
+    ) {
+      return total;
+    }
+
+    if (range && this.activeBlocks.length > 0) {
+      try {
+        let lastStarted = -1;
+        for (let i = 0; i < this.activeBlocks.length; i++) {
+          const el = this.activeBlocks[i].element;
+          if (!el.isConnected) continue;
+          // comparePoint(el, 0) <= 0 means element starts before or inside visible range
+          if (range.comparePoint(el, 0) <= 0) {
+            lastStarted = i;
+          } else {
+            break;
+          }
+        }
+        if (lastStarted >= 0) {
+          const prevSum = lastStarted > 0 ? this.activeChapterUnitPrefix[lastStarted - 1] : 0;
+          const blkUnits = this.activeChapterUnitPerBlock[lastStarted] ?? 0;
+          const blkEl = this.activeBlocks[lastStarted].element;
+          // If the visible range ends inside this block, interpolate within it; else count full block
+          let blkRatio = 1;
+          if (blkEl.contains(range.endContainer)) {
+            const fullLen = Math.max(1, this.activeBlocks[lastStarted].text.length);
+            if (range.endContainer.nodeType === 3) {
+              blkRatio = Math.max(0.15, Math.min(1, range.endOffset / fullLen));
+            } else {
+              blkRatio = 0.6;
+            }
+          }
+          return Math.max(0, Math.min(total, Math.round(prevSum + blkUnits * blkRatio)));
+        }
+      } catch {
+        // Fall through to progression estimate if range belongs to a transitioning document
+      }
+    }
+
+    return Math.max(0, Math.min(total, Math.round(progression * total)));
+  }
+
+  private computeChapterMinutesLeft(
+    readCount: number,
+    totalCount: number,
+    unit: '词' | '字',
+    foliateSectionMinutes: number | undefined,
+  ): number | null {
+    if (totalCount > 0) {
+      const remaining = Math.max(0, totalCount - readCount);
+      if (remaining === 0) return 0;
+      const unitsPerMin = unit === '字' ? 380 : 220;
+      return Math.max(1, Math.ceil(remaining / unitsPerMin));
+    }
+    if (typeof foliateSectionMinutes === 'number' && Number.isFinite(foliateSectionMinutes)) {
+      return Math.max(0, Math.ceil(foliateSectionMinutes));
+    }
+    return null;
   }
 
   private handleSectionLoad(doc: Document, index: number): void {
@@ -466,16 +606,18 @@ export class FoliateAdapter {
 
     // 1. Apply bilingual CSS mode attributes immediately
     setDocumentBilingualMode(doc, this.bilingualMode);
-    setDocumentMaskRevealAll(doc, this.maskRevealAll);
 
     // 2. Deterministically extract TranslatableBlocks (100% aligned with Rust backend)
     const blocks = extractBlocksFromDocument(doc);
     this.activeBlocks = blocks;
+    const unitStats = countReadableUnits(blocks.map((b) => b.text));
+    this.activeChapterUnitPerBlock = unitStats.perBlock;
+    this.activeChapterUnitPrefix = unitStats.prefix;
+    this.activeChapterTotalUnits = unitStats.total;
+    this.activeChapterUnitLabel = unitStats.unit;
 
     // 3. Mount non-destructive <lecto-tr data-lecto-tr="1"> placeholders
-    mountBilingualPlaceholders(doc, blocks, () => {
-      this.redrawOverlayer();
-    });
+    mountBilingualPlaceholders(doc, blocks);
 
     // 4. Re-apply cached chapter translations if already fetched
     const cachedMap = this.chapterTranslations.get(spineHref);
@@ -574,17 +716,11 @@ export class FoliateAdapter {
       }, 220);
     });
 
-    // Tap zones (left / center / right) ignoring links, highlights, mask taps, and text selection
+    // Tap zones (left / center / right) ignoring links, highlights, and text selection
     doc.addEventListener('click', (e: MouseEvent) => {
       if (this.destroyed) return;
       const target = e.target as Element | null;
       if (target?.closest?.('a[href]')) return;
-      if (
-        this.bilingualMode === 'mask' &&
-        target?.closest?.(`lecto-tr[${LECTO_TR_ATTR}="1"]`)
-      ) {
-        return;
-      }
 
       // Check if clicking an existing highlight in overlayer
       const content = this.getActiveContentEntry();
@@ -814,14 +950,6 @@ export class FoliateAdapter {
 
     // 5. Redraw highlights after re-pagination
     this.redrawOverlayer();
-  }
-
-  setMaskRevealAll(revealAll: boolean): void {
-    this.maskRevealAll = revealAll;
-    if (this.activeDoc) {
-      setDocumentMaskRevealAll(this.activeDoc, revealAll);
-      this.redrawOverlayer();
-    }
   }
 
   setTypography(prefs: TypographyPrefs): void {

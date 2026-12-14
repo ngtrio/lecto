@@ -1,5 +1,6 @@
 export { FoliateAdapter, normalizeRelHref } from './FoliateAdapter';
 export {
+  countReadableUnits,
   extractBlocksFromDocument,
   extractBlocksFromHtml,
   matchTranslatedBlocks,
@@ -30,7 +31,6 @@ export {
   clearChapterTranslationsInDoc,
   setChapterSkeletonLoading,
   setDocumentBilingualMode,
-  setDocumentMaskRevealAll,
 } from './bilingualLayer';
 export type {
   AdapterCallbacks,
