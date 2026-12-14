@@ -1,0 +1,47 @@
+[
+  {
+    "block_index": 0,
+    "source_hash": "084e0831bd4aff91",
+    "text": "Deterministic Block Extraction"
+  },
+  {
+    "block_index": 1,
+    "source_hash": "1abae650e04e8106",
+    "text": "Call extract_blocks_from_html() on each spine XHTML document to produce stable block indices."
+  },
+  {
+    "block_index": 2,
+    "source_hash": "3a7c2db66d460d46",
+    "text": "Figure 2.1: Bilingual overlay pipeline without mutating original text nodes."
+  },
+  {
+    "block_index": 3,
+    "source_hash": "c6f3bfd45614178a",
+    "text": "Term"
+  },
+  {
+    "block_index": 4,
+    "source_hash": "1f5d64b92820f823",
+    "text": "Meaning"
+  },
+  {
+    "block_index": 5,
+    "source_hash": "d888abb1ec2b353f",
+    "text": "CFI"
+  },
+  {
+    "block_index": 6,
+    "source_hash": "0e23df20ab9c566c",
+    "text": "Canonical Fragment Identifier"
+  },
+  {
+    "block_index": 7,
+    "source_hash": "3be970ee36703d2e",
+    "text": "Lecto"
+  },
+  {
+    "block_index": 8,
+    "source_hash": "1cb38fcbd6b35722",
+    "text": "A lightweight self-hosted EPUB manager and bilingual deep-reading service."
+  }
+]

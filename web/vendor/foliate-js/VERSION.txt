@@ -1,0 +1,24 @@
+Upstream: https://github.com/johnfactotum/foliate-js
+License: MIT
+Commit: 78914aef4466eb960965702401634c2cb348e9b1
+Vendored: 2026-12-14
+
+Included core EPUB ESM modules:
+- view.js
+- epub.js
+- epubcfi.js
+- paginator.js
+- fixed-layout.js
+- overlayer.js
+- progress.js
+- text-walker.js
+- search.js
+- footnotes.js
+- tts.js
+- vendor/zip.js
+- LICENSE
+
+Local vendor adjustments (minimal, for Vite bundling & React lifecycle safety):
+1. view.js: restricted makeBook() to EPUB (ZIP/directory) only so Vite does not bundle unused PDF.js (13MB), MOBI, FB2, or CBZ modules; added credentials: 'include' to fetchFile(); guarded customElements.define().
+2. paginator.js: null-safe destroy() for React StrictMode unmount-before-load; expose iframe reference in getContents() for exact host-viewport popover coordinate mapping; guarded customElements.define().
+3. fixed-layout.js: guarded customElements.define().

@@ -1,0 +1,35 @@
+# Version control & editor metadata
+.git
+.gitignore
+.github
+.vscode
+.idea
+.DS_Store
+
+# Local build artifacts & runtime data
+target
+data
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+
+# Frontend dependencies & build outputs
+web/node_modules
+web/dist
+web/.tanstack
+web/tsconfig.tsbuildinfo
+web/coverage
+
+# Documentation, specs & scripts not required in image build
+docs
+scripts
+README.md
+Dockerfile
+docker-compose.yml
+
+# Backend integration tests & generated OpenAPI schema
+backend/tests
+backend/openapi.json
