@@ -45,8 +45,11 @@ use crate::llm::{
 use crate::state::AppState;
 use crate::storage::{BlobKind, BlobStore};
 
-const MAX_BLOCKS_PER_BATCH: usize = 10;
-const MAX_CHARS_PER_BATCH: usize = 1800;
+const MAX_BLOCKS_PER_BATCH: usize = 24;
+const MAX_TOKENS_PER_BATCH: usize = 1600;
+const BLOCK_MARKUP_OVERHEAD_TOKENS: usize = 8;
+const MAX_CHAPTER_REF_TOKENS: usize = 9000;
+const SLIDING_WINDOW_BLOCKS: usize = 5;
 const MAX_FINISHED_LIVE_JOBS: usize = 20;
 const MAX_PREVIEW_PAIRS: usize = 4;
 const MAX_PREVIEW_CHARS: usize = 240;
@@ -1720,8 +1723,10 @@ impl TranslationService {
     }
 }
 
-/// Builds surrounding consistency context for a batch or single-block retry:
-/// up to 3 immediately preceding translated blocks + next 1 source block lookahead + book/chapter metadata.
+/// Builds chapter-wide cached context + surrounding sliding window for a batch or single-block retry:
+/// - static full-chapter plain source reference (up to 36K chars, cached across every batch in the chapter)
+/// - up to 5 immediately preceding translated blocks (`readonly_context`)
+/// - next 2 source blocks as `lookahead_sources` when the chapter exceeds the full-chapter reference cap.
 fn build_surrounding_context(
     all_blocks: &[TranslatableBlock],
     translated_by_idx: &HashMap<i32, String>,
@@ -1742,16 +1747,38 @@ fn build_surrounding_context(
                 translated: tr.clone(),
             })
         })
-        .take(3)
+        .take(SLIDING_WINDOW_BLOCKS)
         .collect();
     prev_pairs.reverse();
 
-    let lookahead_sources: Vec<String> = all_blocks
-        .iter()
-        .filter(|b| b.block_index > end_block_idx)
-        .take(1)
-        .map(|b| b.text.clone())
-        .collect();
+    // Build static chapter-wide reference (identical for every batch in this chapter -> hits Prompt Cache)
+    let mut chapter_ref = String::new();
+    let mut ref_truncated = false;
+    let mut ref_tokens = 0usize;
+    for b in all_blocks {
+        let blk_tokens = estimate_tokens(&b.text) + 1; // +1 for paragraph break
+        if ref_tokens + blk_tokens > MAX_CHAPTER_REF_TOKENS {
+            ref_truncated = true;
+            break;
+        }
+        if !chapter_ref.is_empty() {
+            chapter_ref.push_str("\n\n");
+        }
+        chapter_ref.push_str(&b.text);
+        ref_tokens += blk_tokens;
+    }
+
+    // Full-chapter reference already includes all following text unless truncated on huge chapters
+    let lookahead_sources: Vec<String> = if ref_truncated {
+        all_blocks
+            .iter()
+            .filter(|b| b.block_index > end_block_idx)
+            .take(2)
+            .map(|b| b.text.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     BatchContext {
         book_title: Some(book_title.to_string()),
@@ -1765,31 +1792,98 @@ fn build_surrounding_context(
         } else {
             Some(chapter_title.to_string())
         },
+        chapter_reference: if chapter_ref.is_empty() {
+            None
+        } else {
+            Some(chapter_ref)
+        },
         readonly_context: prev_pairs,
         lookahead_sources,
     }
 }
 
+#[inline]
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+/// Lightweight cross-language token estimator for batch/context budgeting
+/// (zero external tokenizer dependency; ~±10% accuracy on natural book prose).
+/// - ASCII alphanumerics/whitespace: 0.25 token/char (~4 chars/token)
+/// - CJK ideographs/kana/hangul/fullwidth: 1.00 token/char (conservative upper bound)
+/// - Other chars (ASCII punctuation, XML/HTML markup, accented Latin): 0.50 token/char
+fn estimate_tokens(text: &str) -> usize {
+    let quarter_tokens: usize = text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace() {
+                1
+            } else if is_cjk(ch) {
+                4
+            } else {
+                2
+            }
+        })
+        .sum();
+    quarter_tokens.div_ceil(4)
+}
+
+#[inline]
+fn estimate_block_batch_tokens(text: &str) -> usize {
+    estimate_tokens(text) + BLOCK_MARKUP_OVERHEAD_TOKENS
+}
+
 fn split_into_batches(blocks: Vec<TranslateInputBlock>) -> Vec<Vec<TranslateInputBlock>> {
-    let mut batches = Vec::new();
-    let mut current = Vec::new();
-    let mut current_chars = 0usize;
+    let mut batches: Vec<Vec<TranslateInputBlock>> = Vec::new();
+    let mut current: Vec<TranslateInputBlock> = Vec::new();
+    let mut current_tokens = 0usize;
 
     for blk in blocks {
-        let blk_chars = blk.text.chars().count();
+        let blk_tokens = estimate_block_batch_tokens(&blk.text);
         if !current.is_empty()
             && (current.len() >= MAX_BLOCKS_PER_BATCH
-                || current_chars + blk_chars > MAX_CHARS_PER_BATCH)
+                || current_tokens + blk_tokens > MAX_TOKENS_PER_BATCH)
         {
             batches.push(std::mem::take(&mut current));
-            current_chars = 0;
+            current_tokens = 0;
         }
-        current_chars += blk_chars;
+        current_tokens += blk_tokens;
         current.push(blk);
     }
     if !current.is_empty() {
         batches.push(current);
     }
+
+    // Avoid orphan 1-2 block tail batch when it fits comfortably inside the preceding batch
+    if batches.len() >= 2 {
+        let last_len = batches.last().map_or(0, Vec::len);
+        if last_len <= 2 {
+            let prev = &batches[batches.len() - 2];
+            let last = &batches[batches.len() - 1];
+            let combined_blocks = prev.len() + last.len();
+            let combined_tokens: usize = prev
+                .iter()
+                .chain(last.iter())
+                .map(|b| estimate_block_batch_tokens(&b.text))
+                .sum();
+            if combined_blocks <= MAX_BLOCKS_PER_BATCH + 2
+                && combined_tokens <= (MAX_TOKENS_PER_BATCH * 12) / 10
+            {
+                let tail = batches.pop().unwrap();
+                batches.last_mut().unwrap().extend(tail);
+            }
+        }
+    }
+
     batches
 }
 
@@ -3941,5 +4035,71 @@ mod tests {
         assert!(terms.contains(&"Mira"), "got: {terms:?}");
         assert!(!terms.contains(&"Before"), "stopword leaked: {terms:?}");
         assert!(!terms.contains(&"The"), "stopword leaked: {terms:?}");
+    }
+
+    #[test]
+    fn estimate_tokens_weights_ascii_and_cjk_differently() {
+        let en = "The wind from Solis Basin reminded Mira of Master Vaelen's warning.";
+        let en_tokens = estimate_tokens(en);
+        // 67 ASCII chars -> ~17-18 estimated tokens (~4 chars/token)
+        assert!((15..=20).contains(&en_tokens), "got: {en_tokens}");
+
+        let zh = "来自索利斯盆地的风让米拉想起了瓦伦大师的警告。";
+        let zh_tokens = estimate_tokens(zh);
+        // 23 CJK chars -> 23 estimated tokens (conservative ~1 char/token)
+        assert_eq!(zh_tokens, zh.chars().count());
+    }
+
+    #[test]
+    fn split_into_batches_keeps_long_paragraphs_grouped_and_merges_orphan_tail() {
+        // 5 long English paragraphs (~1100 ASCII chars each = ~1415 est tokens) must fit in 1 batch
+        let long_paras: Vec<TranslateInputBlock> = (0..5)
+            .map(|i| TranslateInputBlock {
+                block_index: i,
+                source_hash: format!("h{i}"),
+                text: "a".repeat(1100),
+            })
+            .collect();
+        let batches = split_into_batches(long_paras);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 5);
+
+        // CJK chapters split at ~1600 CJK chars (not 6500 CJK chars!)
+        let cjk_paras: Vec<TranslateInputBlock> = (0..6)
+            .map(|i| TranslateInputBlock {
+                block_index: i,
+                source_hash: format!("c{i}"),
+                text: "汉".repeat(500),
+            })
+            .collect();
+        let cjk_batches = split_into_batches(cjk_paras);
+        assert_eq!(cjk_batches.len(), 2);
+        assert_eq!(cjk_batches[0].len(), 3);
+        assert_eq!(cjk_batches[1].len(), 3);
+
+        // 25 short paragraphs: 1-block orphan tail folds into batch 1 (24 + 1 <= 26)
+        let short_paras: Vec<TranslateInputBlock> = (0..25)
+            .map(|i| TranslateInputBlock {
+                block_index: i,
+                source_hash: format!("s{i}"),
+                text: "A short literary sentence.".to_string(),
+            })
+            .collect();
+        let short_batches = split_into_batches(short_paras);
+        assert_eq!(short_batches.len(), 1);
+        assert_eq!(short_batches[0].len(), 25);
+
+        // 50 tiny dialogue lines hit MAX_BLOCKS_PER_BATCH (24) safety fuse instead of cramming into 1 batch
+        let dialogue: Vec<TranslateInputBlock> = (0..50)
+            .map(|i| TranslateInputBlock {
+                block_index: i,
+                source_hash: format!("d{i}"),
+                text: "Yes.".to_string(),
+            })
+            .collect();
+        let dialogue_batches = split_into_batches(dialogue);
+        assert_eq!(dialogue_batches.len(), 2);
+        assert_eq!(dialogue_batches[0].len(), 24);
+        assert_eq!(dialogue_batches[1].len(), 26);
     }
 }

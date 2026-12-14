@@ -801,6 +801,9 @@ pub struct BatchContext {
     pub book_title: Option<String>,
     pub book_description: Option<String>,
     pub chapter_title: Option<String>,
+    /// Static full-chapter plain source text (up to cap) placed in the prompt prefix so
+    /// Gemini / OpenAI / DeepSeek / Claude implicit prompt caching hits across every batch in a chapter.
+    pub chapter_reference: Option<String>,
     pub readonly_context: Vec<ReadonlyContextPair>,
     pub lookahead_sources: Vec<String>,
 }
@@ -815,6 +818,7 @@ pub struct BatchTranslateRequest {
     pub book_title: Option<String>,
     pub book_description: Option<String>,
     pub chapter_title: Option<String>,
+    pub chapter_reference: Option<String>,
     pub custom_system_prompt: Option<String>,
     pub frequency_penalty: Option<f32>,
     pub repair_instruction: Option<String>,
@@ -901,15 +905,19 @@ struct ChatMessage {
     content: String,
 }
 
+const STATIC_GLOSSARY_PREFIX_LIMIT: usize = 150;
+
 fn build_translation_messages(req: &BatchTranslateRequest) -> Vec<ChatMessage> {
+    // Everything invariant across batches within a chapter lives in `system` so
+    // providers with implicit Prompt Caching (Gemini, OpenAI, DeepSeek, Claude) cache the prefix.
     let mut system = format!(
         "You are a professional literary and technical book translator translating into {}.\n\
          Output ONLY XML numbered tags in the exact format:\n\
          <t id=\"N\">translated text</t>\n\
          Strict rules:\n\
-         1. Preserve every input id exactly once; never merge, split, skip, or invent ids.\n\
+         1. Translate ONLY the <t id=\"...\"> target blocks in the user message; preserve every input id exactly once (never merge, split, skip, or invent ids).\n\
          2. Keep code identifiers, URLs, and mathematical symbols intact.\n\
-         3. Produce natural, idiomatic prose matching the author's tone.\n\
+         3. Produce natural, idiomatic prose matching the author's tone and full-chapter context.\n\
          4. Do NOT output explanations, markdown fences, or commentary outside <t> tags.",
         req.target_lang
     );
@@ -919,55 +927,57 @@ fn build_translation_messages(req: &BatchTranslateRequest) -> Vec<ChatMessage> {
         system.push_str(custom);
     }
 
-    if let Some(repair) = req.repair_instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        system.push_str("\n\nCRITICAL CORRECTION REQUIREMENT:\n");
-        system.push_str(repair);
-    }
-
-    let mut user = String::new();
     let book_title = req.book_title.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let book_desc = req.book_description.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let chapter_title = req.chapter_title.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if book_title.is_some() || book_desc.is_some() || chapter_title.is_some() {
-        user.push_str("<book_context>\n");
+        system.push_str("\n\n<book_context>\n");
         if let Some(t) = book_title {
-            user.push_str(&format!("Title: {t}\n"));
+            system.push_str(&format!("Title: {t}\n"));
         }
         if let Some(ch) = chapter_title {
-            user.push_str(&format!("Chapter: {ch}\n"));
+            system.push_str(&format!("Chapter: {ch}\n"));
         }
         if let Some(d) = book_desc {
-            let short_desc: String = d.chars().take(300).collect();
-            user.push_str(&format!("Brief: {short_desc}\n"));
+            let short_desc: String = d.chars().take(400).collect();
+            system.push_str(&format!("Brief: {short_desc}\n"));
         }
-        user.push_str("</book_context>\n\n");
+        system.push_str("</book_context>");
     }
 
     if !req.glossary.is_empty() {
-        user.push_str("<glossary>\n");
+        system.push_str("\n\n<glossary>\n");
         for g in &req.glossary {
             let lock_mark = if g.locked { " [LOCKED - MUST USE EXACTLY]" } else { "" };
             if g.note.trim().is_empty() {
-                user.push_str(&format!("- {} => {}{}\n", g.source_term, g.target_term, lock_mark));
+                system.push_str(&format!("- {} => {}{}\n", g.source_term, g.target_term, lock_mark));
             } else {
-                user.push_str(&format!(
+                system.push_str(&format!(
                     "- {} => {} ({}){}\n",
                     g.source_term, g.target_term, g.note, lock_mark
                 ));
             }
         }
-        user.push_str("</glossary>\n\n");
+        system.push_str("</glossary>");
     }
 
+    if let Some(chapter_ref) = req.chapter_reference.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        system.push_str("\n\n<chapter_reference_readonly note=\"Full chapter source for global tone, foreshadowing, and pronoun consistency ONLY. DO NOT translate this section.\">\n");
+        system.push_str(chapter_ref);
+        system.push_str("\n</chapter_reference_readonly>");
+    }
+
+    // Dynamic per-batch suffix in `user`
+    let mut user = String::new();
     if !req.readonly_context.is_empty() {
-        user.push_str("<context_readonly note=\"Preceding paragraphs for pronoun & tone continuity only. DO NOT translate these lines.\">\n");
+        user.push_str("<context_readonly note=\"Immediately preceding translated paragraphs for pronoun, voice & rhythm continuity only. DO NOT repeat or translate these lines.\">\n");
         for pair in &req.readonly_context {
             user.push_str(&format!("SRC: {}\nTR: {}\n", pair.source, pair.translated));
         }
         user.push_str("</context_readonly>\n\n");
     }
 
-    user.push_str("Translate the following blocks:\n");
+    user.push_str("Translate ONLY the following blocks:\n");
     for b in &req.blocks {
         user.push_str(&format!("<t id=\"{}\">{}</t>\n", b.block_index, b.text));
     }
@@ -979,6 +989,12 @@ fn build_translation_messages(req: &BatchTranslateRequest) -> Vec<ChatMessage> {
             user.push('\n');
         }
         user.push_str("</lookahead_readonly>\n");
+    }
+
+    if let Some(repair) = req.repair_instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        user.push_str("\nCRITICAL CORRECTION REQUIREMENT:\n");
+        user.push_str(repair);
+        user.push('\n');
     }
 
     vec![
@@ -1171,15 +1187,23 @@ fn translate_recursive<'a>(
         }
 
         let matched_glossary = filter_matching_glossary(blocks, book_glossary);
+        // Keep the glossary prefix stable across batches for Prompt Caching when <= 150 entries;
+        // otherwise inject only matched terms to avoid bloating tiny-context models.
+        let prompt_glossary = if book_glossary.len() <= STATIC_GLOSSARY_PREFIX_LIMIT {
+            book_glossary.to_vec()
+        } else {
+            matched_glossary.clone()
+        };
         let req = BatchTranslateRequest {
             blocks: blocks.to_vec(),
             target_lang: cfg.target_lang.clone(),
-            glossary: matched_glossary.clone(),
+            glossary: prompt_glossary,
             readonly_context: ctx.readonly_context.clone(),
             lookahead_sources: ctx.lookahead_sources.clone(),
             book_title: ctx.book_title.clone(),
             book_description: ctx.book_description.clone(),
             chapter_title: ctx.chapter_title.clone(),
+            chapter_reference: ctx.chapter_reference.clone(),
             custom_system_prompt: cfg.system_prompt.clone(),
             frequency_penalty,
             repair_instruction: None,
@@ -1404,6 +1428,7 @@ async fn repair_locked_glossary_block(
         book_title: ctx.book_title.clone(),
         book_description: ctx.book_description.clone(),
         chapter_title: ctx.chapter_title.clone(),
+        chapter_reference: ctx.chapter_reference.clone(),
         custom_system_prompt: cfg.system_prompt.clone(),
         frequency_penalty,
         repair_instruction: Some(format!(
@@ -2738,16 +2763,21 @@ Let me think carefully about translating "Solis Basin"...
             book_title: Some("The Glass Meridian".to_string()),
             book_description: Some("A quiet astronomical novel.".to_string()),
             chapter_title: Some("Chapter 1 · The Salt Horizon".to_string()),
+            chapter_reference: Some("Before dawn. Mira checked the lens. The bell struck four.".to_string()),
             custom_system_prompt: Some("文学克制风格".to_string()),
             frequency_penalty: None,
             repair_instruction: None,
         };
         let msgs = build_translation_messages(&req);
         assert_eq!(msgs.len(), 2);
+        // Static prefix in system message for Prompt Caching
         assert!(msgs[0].content.contains("文学克制风格"));
-        assert!(msgs[1].content.contains("<book_context>"));
-        assert!(msgs[1].content.contains("The Glass Meridian"));
-        assert!(msgs[1].content.contains("Chapter 1 · The Salt Horizon"));
+        assert!(msgs[0].content.contains("<book_context>"));
+        assert!(msgs[0].content.contains("The Glass Meridian"));
+        assert!(msgs[0].content.contains("Chapter 1 · The Salt Horizon"));
+        assert!(msgs[0].content.contains("<glossary>"));
+        assert!(msgs[0].content.contains("<chapter_reference_readonly"));
+        // Dynamic per-batch suffix in user message
         assert!(msgs[1].content.contains("<context_readonly"));
         assert!(msgs[1].content.contains("<lookahead_readonly"));
         assert!(msgs[1].content.contains("The bell struck four."));

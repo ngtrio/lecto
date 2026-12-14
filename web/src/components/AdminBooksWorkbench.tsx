@@ -1017,7 +1017,7 @@ export function AdminBooksWorkbench({
             <div className="flex items-center justify-between text-[11.5px]">
               <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-primary)]">
                 <SlidersHorizontal className="h-3 w-3 text-[var(--accent)]" />
-                {workbench?.batch_size ?? 10}段/批 · 前3滑窗+前瞻
+                ~1.6K tok/批 · 整章语境+前5滑窗
               </span>
               <span className="text-[10.5px] text-[var(--accent)]">
                 {rightSurface === 'brief' ? '回书稿' : '定调/术语'}
@@ -1205,7 +1205,7 @@ export function AdminBooksWorkbench({
                           <PositionalChapterBar
                             blockStates={ch.block_states}
                             status={ch.status}
-                            batchSize={workbench?.batch_size ?? 10}
+                            batchSize={workbench?.batch_size ?? 24}
                             height={3}
                           />
                         </div>
@@ -1475,7 +1475,7 @@ export function AdminBooksWorkbench({
                       <PositionalChapterBar
                         blockStates={ch.block_states}
                         status={ch.status}
-                        batchSize={workbench?.batch_size ?? 10}
+                        batchSize={workbench?.batch_size ?? 24}
                         height={9}
                       />
                     </button>
@@ -1499,7 +1499,7 @@ export function AdminBooksWorkbench({
                   );
                   const batches = Math.max(
                     1,
-                    Math.ceil(target.total_blocks / Math.max(4, workbench?.batch_size ?? 10)),
+                    Math.ceil(target.total_blocks / Math.max(4, workbench?.batch_size ?? 24)),
                   );
                   return (
                     <span className="truncate text-[var(--ink-secondary)]">
@@ -1896,7 +1896,7 @@ function ManuscriptProofSurface({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="font-medium text-[var(--ink-primary)]">一致性语境</span>
               <span className="text-[var(--ink-muted)]">·</span>
-              <span>{workbench.batch_size}段微批 + 前3滑窗 + 后1前瞻</span>
+              <span>整章只读原文前缀(Cache) + 前5段滑窗 + ~1.6K tok 跨语种微批</span>
               {workbench.description.trim() && (
                 <>
                   <span className="text-[var(--ink-muted)]">·</span>
@@ -2117,7 +2117,7 @@ function ManuscriptProofSurface({
                       type="button"
                       disabled={isRetrying}
                       onClick={() => onRetryBlock(p.block_index)}
-                      title="自动带入前 3 段已译 + 后 1 段原文 + 本书定调与命中术语重翻"
+                      title="自动带入整章只读原文 + 前 5 段已译 + 本书定调与命中术语重翻"
                       className="pointer-events-none absolute -right-1 -top-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition hover:border-[var(--accent)] hover:text-[var(--accent)] group-hover:pointer-events-auto group-hover:opacity-100 disabled:opacity-70"
                     >
                       {isRetrying ? '重翻中…' : '带上下文重翻'}
@@ -2135,16 +2135,16 @@ function ManuscriptProofSurface({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--accent)]">
                       <span className="lecto-pulse-dot !h-1.5 !w-1.5" />
-                      连贯批翻中（¶{batchingParas[0].block_index + 1}–¶
-                      {batchingParas[batchingParas.length - 1].block_index + 1}，共{' '}
-                      {batchingParas.length} 段合并请求）
+                      {batchingParas.length === 1
+                        ? `正在翻译 ¶${batchingParas[0].block_index + 1}（单段补翻/长段）`
+                        : `连贯批翻中（¶${batchingParas[0].block_index + 1}–¶${batchingParas[batchingParas.length - 1].block_index + 1}，共 ${batchingParas.length} 段合并请求）`}
                     </span>
                     <span className="flex flex-wrap items-center gap-1 font-mono text-[10.5px] text-[var(--ink-muted)]">
                       <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2">
-                        前3段滑窗
+                        整章只读语境
                       </span>
                       <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2">
-                        后1段前瞻
+                        前5段滑窗
                       </span>
                       {matchedTerms.length > 0 && (
                         <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2">
@@ -2379,13 +2379,13 @@ function BriefAndGlossarySurface({
             <div className="grid grid-cols-3 gap-2 text-[11px]">
               <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2">
                 <div className="font-medium text-[var(--ink-primary)]">
-                  {workbench.batch_size} 段微批
+                  ~1.6K tok / ≤{workbench.batch_size} 段
                 </div>
-                <div className="mt-0.5 text-[var(--ink-muted)]">XML 编号防错位</div>
+                <div className="mt-0.5 text-[var(--ink-muted)]">精准输出防偷懒截断</div>
               </div>
               <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2">
-                <div className="font-medium text-[var(--ink-primary)]">前后滑窗</div>
-                <div className="mt-0.5 text-[var(--ink-muted)]">前 3 已译 + 后 1 前瞻</div>
+                <div className="font-medium text-[var(--ink-primary)]">整章语境 + 滑窗</div>
+                <div className="mt-0.5 text-[var(--ink-muted)]">固定前缀吃 Prompt Cache</div>
               </div>
               <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2">
                 <div className="font-medium text-[var(--ink-primary)]">机械质检</div>
