@@ -183,12 +183,24 @@ img, svg {
   max-width: 100%;
 }
 
+/* Hide EPUB 3 print-edition pagebreak anchors visually while preserving DOM nodes for CFI/navigation */
+body [role~="doc-pagebreak"] {
+  display: none !important;
+}
+body [*|type~="pagebreak"] {
+  display: none !important;
+}
+body [epub\\:type~="pagebreak"] {
+  display: none !important;
+}
+
 /* ================================================================
    Isolated Non-Destructive Bilingual Layer (<lecto-tr>)
    Pure CSS 4-mode state machine driven by html[data-lecto-mode]
    ================================================================ */
 lecto-tr[${LECTO_TR_ATTR}="1"] {
   display: none;
+  clear: both !important;
   user-select: none !important;
   -webkit-user-select: none !important;
   -moz-user-select: none !important;

@@ -1,5 +1,5 @@
 import * as CFI from '../../../vendor/foliate-js/epubcfi.js';
-import { normalizeWhitespace } from './blockExtractor';
+import { isHiddenOrPagebreakElement, normalizeWhitespace } from './blockExtractor';
 
 export const LECTO_TR_ATTR = 'data-lecto-tr';
 export const LECTO_BLOCK_ATTR = 'data-lecto-block';
@@ -152,7 +152,14 @@ function collectOriginalTextIndex(root: Node): { fullText: string; segments: Tex
     if (node.nodeType === 1) {
       const el = node as Element;
       const tag = (el.localName || el.tagName).toLowerCase();
-      if (tag === 'script' || tag === 'style' || isLectoTrElement(el)) return;
+      if (
+        tag === 'script' ||
+        tag === 'style' ||
+        isLectoTrElement(el) ||
+        isHiddenOrPagebreakElement(el)
+      ) {
+        return;
+      }
       for (let child = el.firstChild; child; child = child.nextSibling) {
         walk(child);
       }

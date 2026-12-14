@@ -10,6 +10,7 @@ import {
 } from './blockExtractor';
 import {
   applyTranslationsToDocument,
+  buildReaderStylesheet,
   mountBilingualPlaceholders,
 } from './bilingualLayer';
 import {
@@ -225,5 +226,52 @@ describe('CFI isolation with <lecto-tr> and TextQuoteSelector fallback', () => {
     });
     expect(dupRange?.toString()).toBe('glass lens');
     expect(dupRange?.startContainer.parentElement?.textContent).toContain('Beta');
+  });
+});
+
+describe('EPUB 3 pagebreak and hidden metadata handling', () => {
+  const pagebreakXhtml = `<?xml version="1.0" encoding="utf-8"?>
+  <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+    <body>
+      <section>
+        <div><span epub:type="pagebreak" role="doc-pagebreak" id="page_1"><span id="p1" hidden="hidden">1</span><span aria-hidden="true" class="page-number">Page 1</span></span></div>
+        <h1>Introduction</h1>
+        <p>This truly makes a <span epub:type="pagebreak" role="doc-pagebreak" id="page_2"><span id="p2" hidden="hidden">2</span><span aria-hidden="true" class="page-number">Page 2</span></span>difference to daily life.</p>
+        <p><span epub:type="pagebreak" id="page_51">Page 51</span>The unemployed welfare state</p>
+        <p>Visible <span hidden="hidden">secret metadata</span>text remains clean.</p>
+        <p><span role="doc-pagebreak">Page 52</span></p>
+      </section>
+    </body>
+  </html>`;
+
+  it('excludes doc-pagebreak, epub:type=pagebreak, and hidden spans in both HTML and XHTML DOMs', () => {
+    const htmlBlocks = extractBlocksFromHtml(pagebreakXhtml);
+    expect(htmlBlocks.map((b) => b.text)).toEqual([
+      'Introduction',
+      'This truly makes a difference to daily life.',
+      'The unemployed welfare state',
+      'Visible text remains clean.',
+    ]);
+
+    // Also verify real XHTML parsing (as used inside foliate-js EPUB 3 iframes)
+    const xhtmlDoc = new DOMParser().parseFromString(pagebreakXhtml, 'application/xhtml+xml');
+    const xhtmlBlocks = extractBlocksFromDocument(xhtmlDoc);
+    expect(xhtmlBlocks.map((b) => b.text)).toEqual(htmlBlocks.map((b) => b.text));
+    expect(xhtmlBlocks.map((b) => b.sourceHash)).toEqual(htmlBlocks.map((b) => b.source_hash));
+  });
+
+  it('hides EPUB 3 pagebreak anchors and clears floats on <lecto-tr> in reader stylesheet', () => {
+    const css = buildReaderStylesheet({
+      theme: 'paper',
+      font: 'serif',
+      fontSize: 18,
+      lineHeight: 1.75,
+      margin: 'medium',
+      layout: 'single',
+    });
+    expect(css).toContain('[role~="doc-pagebreak"]');
+    expect(css).toContain('[*|type~="pagebreak"]');
+    expect(css).toContain('display: none !important');
+    expect(css).toContain('clear: both !important');
   });
 });

@@ -148,17 +148,49 @@ function getTagName(el: Element): string {
   return (el.localName || el.tagName).toLowerCase();
 }
 
+export function isHiddenOrPagebreakElement(el: Element): boolean {
+  for (const attr of Array.from(el.attributes)) {
+    const k = attr.name.toLowerCase();
+    const v = attr.value;
+    if (k === 'hidden') {
+      const vLower = v.trim().toLowerCase();
+      if (vLower !== 'false' && vLower !== 'until-found') {
+        return true;
+      }
+    }
+    if (k === 'role' && v.split(/\p{White_Space}+/u).includes('doc-pagebreak')) {
+      return true;
+    }
+    const isEpubType =
+      k === 'epub:type' ||
+      k.endsWith(':type') ||
+      (attr.namespaceURI === 'http://www.idpf.org/2007/ops' &&
+        attr.localName.toLowerCase() === 'type');
+    if (isEpubType && v.split(/\p{White_Space}+/u).includes('pagebreak')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isExcludedElement(el: Element): boolean {
   const tag = getTagName(el);
   if (EXCLUDED_TAGS.has(tag)) return true;
   if (el.getAttribute('data-lecto-tr') === '1') return true;
+  if (isHiddenOrPagebreakElement(el)) return true;
   if (tag === 'nav') {
     for (const attr of Array.from(el.attributes)) {
       const k = attr.name.toLowerCase();
       const v = attr.value;
+      const isType =
+        k === 'epub:type' ||
+        k.endsWith(':type') ||
+        k === 'type' ||
+        (attr.namespaceURI === 'http://www.idpf.org/2007/ops' &&
+          attr.localName.toLowerCase() === 'type');
       if (
-        (k.endsWith('type') && v.split(/\p{White_Space}+/u).includes('toc')) ||
-        (k === 'role' && v === 'doc-toc')
+        (isType && v.split(/\p{White_Space}+/u).includes('toc')) ||
+        (k === 'role' && v.split(/\p{White_Space}+/u).includes('doc-toc'))
       ) {
         return true;
       }

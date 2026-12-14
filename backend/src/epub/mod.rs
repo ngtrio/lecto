@@ -374,13 +374,32 @@ pub fn extract_blocks_from_html(html_str: &str) -> Vec<TranslatableBlock> {
         if matches!(tag, "script" | "style" | "svg" | "math" | "pre" | "noscript") {
             return true;
         }
-        if tag == "nav" {
-            for (k, v) in el.value().attrs() {
-                if (k.ends_with("type") && v.split_whitespace().any(|t| t == "toc"))
-                    || (k == "role" && v == "doc-toc")
-                {
+        for (k, v) in el.value().attrs() {
+            let k_lower = k.to_ascii_lowercase();
+            if k_lower == "hidden" {
+                let v_lower = v.trim().to_ascii_lowercase();
+                if v_lower != "false" && v_lower != "until-found" {
                     return true;
                 }
+            }
+            if k_lower == "role" {
+                if v.split_whitespace().any(|t| t == "doc-pagebreak") {
+                    return true;
+                }
+                if tag == "nav" && v.split_whitespace().any(|t| t == "doc-toc") {
+                    return true;
+                }
+            }
+            if k_lower == "epub:type" || k_lower.ends_with(":type") {
+                if v.split_whitespace().any(|t| t == "pagebreak") {
+                    return true;
+                }
+                if tag == "nav" && v.split_whitespace().any(|t| t == "toc") {
+                    return true;
+                }
+            }
+            if tag == "nav" && k_lower == "type" && v.split_whitespace().any(|t| t == "toc") {
+                return true;
             }
         }
         false
@@ -939,5 +958,32 @@ mod tests {
         assert_eq!(blocks[3].text, "First item");
         assert_eq!(blocks[4].text, "Second item");
         assert_eq!(blocks[0].source_hash.len(), 16);
+    }
+
+    #[test]
+    fn excludes_epub3_pagebreak_markers_and_hidden_elements_from_blocks() {
+        let html = r#"<?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+          <body>
+            <section>
+              <div><span epub:type="pagebreak" role="doc-pagebreak" id="page_1"><span id="p1" hidden="hidden">1</span><span aria-hidden="true" class="page-number">Page 1</span></span></div>
+              <h1>Introduction</h1>
+              <p>This truly makes a <span epub:type="pagebreak" role="doc-pagebreak" id="page_2"><span id="p2" hidden="hidden">2</span><span aria-hidden="true" class="page-number">Page 2</span></span>difference to daily life.</p>
+              <p><span epub:type="pagebreak" id="page_51">Page 51</span>The unemployed welfare state</p>
+              <p>Visible <span hidden>secret metadata</span>text remains clean.</p>
+              <p><span role="doc-pagebreak">Page 52</span></p>
+            </section>
+          </body>
+        </html>"#;
+
+        let blocks = extract_blocks_from_html(html);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].text, "Introduction");
+        assert_eq!(
+            blocks[1].text,
+            "This truly makes a difference to daily life."
+        );
+        assert_eq!(blocks[2].text, "The unemployed welfare state");
+        assert_eq!(blocks[3].text, "Visible text remains clean.");
     }
 }
