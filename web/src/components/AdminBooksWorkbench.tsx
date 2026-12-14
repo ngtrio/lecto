@@ -754,7 +754,17 @@ export function AdminBooksWorkbench({
 
   const selectedHrefs = activeBookId ? (selectedHrefsByBook[activeBookId] ?? []) : [];
   const selectedBodyChapters = bodyChapters.filter((c) => selectedHrefs.includes(c.spine_href));
-  const includesCompleted = selectedBodyChapters.some((c) => c.status === 'completed');
+  const allSelectedCompleted =
+    selectedBodyChapters.length > 0 &&
+    selectedBodyChapters.every((c) => c.status === 'completed');
+  const selectedPendingBlocks = selectedBodyChapters.reduce(
+    (sum, c) => sum + Math.max(0, c.total_blocks - c.completed_blocks),
+    0,
+  );
+  const selectedDoneBlocks = selectedBodyChapters.reduce(
+    (sum, c) => sum + c.completed_blocks,
+    0,
+  );
   const totalPct =
     workbench && workbench.total_blocks > 0
       ? Math.round((workbench.completed_blocks / workbench.total_blocks) * 100)
@@ -805,11 +815,10 @@ export function AdminBooksWorkbench({
     }
     const targets = overrideHrefs ?? selectedBodyChapters.map((c) => c.spine_href);
     if (targets.length === 0) return;
+    const targetMetas = bodyChapters.filter((c) => targets.includes(c.spine_href));
     const force =
       forceOverride ??
-      bodyChapters
-        .filter((c) => targets.includes(c.spine_href))
-        .some((c) => c.status === 'completed');
+      (targetMetas.length > 0 && targetMetas.every((c) => c.status === 'completed'));
     startChaptersMut.mutate({
       bookId: activeBookId,
       targetChapters: targets,
@@ -1265,9 +1274,11 @@ export function AdminBooksWorkbench({
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              {includesCompleted
+              {allSelectedCompleted
                 ? `重翻已选 ${selectedBodyChapters.length} 章`
-                : `翻译已选 ${selectedBodyChapters.length} 章`}
+                : selectedPendingBlocks > 0 && selectedDoneBlocks > 0
+                  ? `补翻缺失 ${selectedPendingBlocks} 段（${selectedBodyChapters.length} 章）`
+                  : `翻译已选 ${selectedBodyChapters.length} 章`}
             </button>
           )}
         </div>
@@ -1851,6 +1862,17 @@ function ManuscriptProofSurface({
             </div>
 
             <div className="flex items-center gap-1.5 text-[11px]">
+              {pendingCount > 0 && workbench.status !== 'running' && (
+                <button
+                  type="button"
+                  onClick={onTranslateThisChapter}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition hover:opacity-90"
+                  style={{ background: 'var(--btn-ink)', color: 'var(--btn-ink-text)' }}
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  {doneCount > 0 ? `补翻本章 ${pendingCount} 段` : `翻译本章`}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onLayoutChange(layout === 'facing' ? 'interleaved' : 'facing')}

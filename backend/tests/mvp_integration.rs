@@ -13,12 +13,12 @@ use http_body_util::BodyExt;
 use lecto_backend::build_router;
 use lecto_backend::config::AppConfig;
 use lecto_backend::db::init_db;
-use lecto_backend::entities::{ai_configs, books};
+use lecto_backend::entities::{ai_configs, books, chapter_translations};
 use lecto_backend::epub::{extract_blocks_from_html, TranslatableBlock};
 use lecto_backend::llm::{BisectionOptions, FakeLlmAdapter, FakeLlmBehavior};
 use lecto_backend::state::AppState;
 use lecto_backend::storage::{BlobKind, MemoryStore};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use zip::write::SimpleFileOptions;
@@ -2084,6 +2084,90 @@ async fn m5_admin_workbench_proof_target_chapters_single_job_and_contextual_retr
     assert_eq!(wb_ready["status"], "ready");
     assert_eq!(wb_ready["completed_chapters"], 2);
     assert_eq!(wb_ready["completed_blocks"], 7);
+
+    // 7. Stale source_hash (e.g. after EPUB pagebreak extractor cleanup) surfaces as missing in workbench,
+    //    and incremental fill (`force_retranslate: false`) retranslates ONLY the stale block and evicts the old row.
+    let stale_row = chapter_translations::Entity::find()
+        .filter(chapter_translations::Column::BookId.eq(&book_id))
+        .filter(chapter_translations::Column::SpineHref.eq("text/ch01.xhtml"))
+        .filter(chapter_translations::Column::BlockIndex.eq(1))
+        .one(&h.state.db)
+        .await
+        .unwrap()
+        .expect("ch01 block 1 row");
+    let mut am: chapter_translations::ActiveModel = stale_row.into();
+    am.source_hash = Set("stale_old_hash00".to_string());
+    am.update(&h.state.db).await.unwrap();
+
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/admin/books/{book_id}/translation-workbench"))
+                .header(COOKIE, &h.admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let wb_stale = read_json(resp).await;
+    assert_eq!(wb_stale["completed_blocks"], 6);
+    assert_eq!(wb_stale["completed_chapters"], 1);
+    let ch01_stale = wb_stale["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["spine_href"] == "text/ch01.xhtml")
+        .unwrap();
+    assert_eq!(ch01_stale["status"], "partial");
+    assert_eq!(ch01_stale["block_states"], json!([1, 0, 1, 1]));
+
+    let calls_before = h.fake_llm.translate_call_count();
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/translation-jobs")
+                .header(COOKIE, &h.admin_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "book_id": book_id,
+                        "target_chapters": ["text/ch01.xhtml"],
+                        "force_retranslate": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fill_job_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+    let _ = wait_for_job_status(&h, &fill_job_id, &["completed"]).await;
+    assert_eq!(
+        h.fake_llm.translate_call_count(),
+        calls_before + 1,
+        "incremental fill should only issue 1 call for the single stale block"
+    );
+
+    let ch01_rows = chapter_translations::Entity::find()
+        .filter(chapter_translations::Column::BookId.eq(&book_id))
+        .filter(chapter_translations::Column::SpineHref.eq("text/ch01.xhtml"))
+        .all(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        ch01_rows.len(),
+        4,
+        "stale source_hash row must be evicted on incremental upsert"
+    );
+    assert!(
+        ch01_rows.iter().all(|r| r.source_hash != "stale_old_hash00"),
+        "no stale source_hash row may remain"
+    );
 }
 
 async fn wait_for_job_status(h: &TestHarness, job_id: &str, targets: &[&str]) -> Value {

@@ -1151,6 +1151,7 @@ impl TranslationService {
             .filter(chapter_translations::Column::BookId.eq(&book.id))
             .filter(chapter_translations::Column::TargetLang.eq(&cfg.target_lang))
             .filter(chapter_translations::Column::ProfileHash.eq(&cfg.profile_hash))
+            .order_by_asc(chapter_translations::Column::CreatedAt)
             .all(&self.db)
             .await?;
         let mut existing_by_href: HashMap<String, HashMap<i32, String>> = HashMap::new();
@@ -1907,6 +1908,17 @@ async fn persist_translated_blocks(
     let now = Utc::now();
 
     for b in blocks {
+        // Evict any stale-source_hash cache rows for the same block slot before upserting
+        chapter_translations::Entity::delete_many()
+            .filter(chapter_translations::Column::BookId.eq(book_id))
+            .filter(chapter_translations::Column::SpineHref.eq(spine_href))
+            .filter(chapter_translations::Column::TargetLang.eq(target_lang))
+            .filter(chapter_translations::Column::ProfileHash.eq(profile_hash))
+            .filter(chapter_translations::Column::BlockIndex.eq(b.block_index))
+            .filter(chapter_translations::Column::SourceHash.ne(&b.source_hash))
+            .exec(&txn)
+            .await?;
+
         let model = chapter_translations::ActiveModel {
             id: Set(Uuid::now_v7().to_string()),
             book_id: Set(book_id.to_string()),
@@ -1956,6 +1968,7 @@ async fn load_cached_blocks_map(
         .filter(chapter_translations::Column::TargetLang.eq(target_lang))
         .filter(chapter_translations::Column::ProfileHash.eq(profile_hash))
         .order_by_asc(chapter_translations::Column::BlockIndex)
+        .order_by_asc(chapter_translations::Column::CreatedAt)
         .all(db)
         .await?;
 
@@ -3441,13 +3454,15 @@ pub async fn get_book_translation_workbench(
         .get_or_compute_preflight(&book, &target_lang)
         .await?;
 
-    // Fetch cached translated block indices in a single lightweight column-only query
-    let mut cached_by_href: HashMap<String, HashSet<i32>> = HashMap::new();
-    let cached_pairs: Vec<(String, i32)> = match &global_cfg {
+    // Fetch cached translated `(spine_href, block_index, source_hash)` triples so stale
+    // cache rows (e.g. after extractor normalization fixes) accurately surface as missing.
+    let mut cached_by_href: HashMap<String, HashMap<i32, HashSet<String>>> = HashMap::new();
+    let cached_triples: Vec<(String, i32, String)> = match &global_cfg {
         Some(cfg) => chapter_translations::Entity::find()
             .select_only()
             .column(chapter_translations::Column::SpineHref)
             .column(chapter_translations::Column::BlockIndex)
+            .column(chapter_translations::Column::SourceHash)
             .filter(chapter_translations::Column::BookId.eq(&book.id))
             .filter(chapter_translations::Column::TargetLang.eq(&cfg.target_lang))
             .filter(chapter_translations::Column::ProfileHash.eq(&cfg.profile_hash))
@@ -3458,13 +3473,19 @@ pub async fn get_book_translation_workbench(
             .select_only()
             .column(chapter_translations::Column::SpineHref)
             .column(chapter_translations::Column::BlockIndex)
+            .column(chapter_translations::Column::SourceHash)
             .filter(chapter_translations::Column::BookId.eq(&book.id))
             .into_tuple()
             .all(&state.db)
             .await?,
     };
-    for (href, idx) in cached_pairs {
-        cached_by_href.entry(href).or_default().insert(idx);
+    for (href, idx, source_hash) in cached_triples {
+        cached_by_href
+            .entry(href)
+            .or_default()
+            .entry(idx)
+            .or_default()
+            .insert(source_hash);
     }
 
     // Glossary counts
@@ -3530,7 +3551,7 @@ pub async fn get_book_translation_workbench(
             continue;
         }
 
-        let cached_set = cached_by_href.get(&ch.spine_href);
+        let cached_map = cached_by_href.get(&ch.spine_href);
         let batching_set = state
             .translation
             .get_active_batch_blocks(&book.id, &ch.spine_href);
@@ -3544,7 +3565,14 @@ pub async fn get_book_translation_workbench(
         let mut ch_failed = 0i32;
 
         for idx in 0..(ch.block_count as i32) {
-            if cached_set.is_some_and(|s| s.contains(&idx)) {
+            let expected_hash = ch.block_hashes.get(idx as usize).map(String::as_str);
+            let is_cached = cached_map
+                .and_then(|m| m.get(&idx))
+                .is_some_and(|hashes| match expected_hash {
+                    Some(eh) => hashes.contains(eh),
+                    None => !hashes.is_empty(),
+                });
+            if is_cached {
                 block_states.push(1);
                 ch_done += 1;
             } else if batching_set.contains(&idx) {

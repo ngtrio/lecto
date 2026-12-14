@@ -81,6 +81,10 @@ pub struct PreflightChapter {
     pub char_count: usize,
     pub auto_skip: bool,
     pub skip_reason: Option<String>,
+    /// Deterministic `source_hash` per `block_index` (in-memory only; omitted from JSON/OpenAPI).
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub block_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -549,6 +553,7 @@ pub fn preflight_translation(
             }
         }
 
+        let block_hashes: Vec<String> = blocks.iter().map(|b| b.source_hash.clone()).collect();
         chapters.push(PreflightChapter {
             spine_href: sp.href.clone(),
             title: sp.title.clone(),
@@ -556,6 +561,7 @@ pub fn preflight_translation(
             char_count,
             auto_skip,
             skip_reason,
+            block_hashes,
         });
     }
 
