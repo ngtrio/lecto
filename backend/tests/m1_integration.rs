@@ -9,7 +9,7 @@ use lecto_backend::build_router;
 use lecto_backend::config::AppConfig;
 use lecto_backend::db::init_db;
 use lecto_backend::state::AppState;
-use lecto_backend::storage::{BlobKind, BlobStore, MemoryStore};
+use lecto_backend::storage::{BlobKind, LocalFsStore};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use zip::write::SimpleFileOptions;
@@ -28,9 +28,7 @@ fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, b
         zip.write_all(
             br#"<?xml version="1.0" encoding="UTF-8"?>
             <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-              <rootfiles>
-                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-              </rootfiles>
+              <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
             </container>"#,
         )
         .unwrap();
@@ -51,10 +49,7 @@ fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, b
                 <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
                 <item id="ch1" href="text/ch01.xhtml" media-type="application/xhtml+xml"/>
               </manifest>
-              <spine>
-                <itemref idref="cover-page"/>
-                <itemref idref="ch1"/>
-              </spine>
+              <spine><itemref idref="cover-page"/><itemref idref="ch1"/></spine>
             </package>"#
         );
         zip.start_file("OEBPS/content.opf", opts).unwrap();
@@ -64,25 +59,16 @@ fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, b
         zip.write_all(
             br#"<?xml version="1.0" encoding="utf-8"?>
             <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-              <body>
-                <nav epub:type="toc">
-                  <ol>
-                    <li><a href="cover.xhtml">Cover</a></li>
-                    <li><a href="text/ch01.xhtml">Chapter 1: Opening</a></li>
-                  </ol>
-                </nav>
-              </body>
+              <body><nav epub:type="toc"><ol>
+                <li><a href="cover.xhtml">Cover</a></li>
+                <li><a href="text/ch01.xhtml">Chapter 1: Opening</a></li>
+              </ol></nav></body>
             </html>"#,
         )
         .unwrap();
 
-        // 1x1 PNG bytes
         zip.start_file("OEBPS/images/cover.png", opts).unwrap();
-        zip.write_all(&[
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R',
-        ])
-        .unwrap();
+        zip.write_all(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R']).unwrap();
 
         zip.start_file("OEBPS/cover.xhtml", opts).unwrap();
         zip.write_all(
@@ -94,17 +80,10 @@ fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, b
 
         let ch1 = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
-            <html xmlns="http://www.w3.org/1999/xhtml">
-              <body>
-                <h1>Chapter 1</h1>
-                <p>{body_p1}</p>
-                <p>{body_p2}</p>
-              </body>
-            </html>"#
+            <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>{body_p1}</p><p>{body_p2}</p></body></html>"#
         );
         zip.start_file("OEBPS/text/ch01.xhtml", opts).unwrap();
         zip.write_all(ch1.as_bytes()).unwrap();
-
         zip.finish().unwrap();
     }
     cursor.into_inner()
@@ -112,11 +91,7 @@ fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, b
 
 fn build_multipart_body(boundary: &str, field_name: &str, filename: &str, content_type: &str, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
-    write!(
-        body,
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
-    )
-    .unwrap();
+    write!(body, "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n").unwrap();
     body.extend_from_slice(data);
     write!(body, "\r\n--{boundary}--\r\n").unwrap();
     body
@@ -144,136 +119,68 @@ fn extract_session_cookie(resp: &axum::response::Response) -> String {
 async fn m1_end_to_end_auth_admin_upload_preflight_and_library_isolation() {
     let tmp = tempfile::tempdir().unwrap();
     let db = init_db("sqlite::memory:").await.unwrap();
-    let storage = Arc::new(MemoryStore::default());
-    let config = AppConfig::for_test(tmp.path().to_path_buf(), "sqlite::memory:".to_string());
+    let storage = Arc::new(LocalFsStore::new(tmp.path()));
+    let config = AppConfig::for_test(tmp.path().to_path_buf(), "sqlite::memory:".into());
     let app = build_router(AppState::new(db, storage.clone(), config));
 
-    // 1. Fresh boot -> needs_setup = true, OpenAPI JSON & embedded SPA work
-    let resp = app
-        .clone()
-        .oneshot(Request::get("/api/v1/openapi.json").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let openapi_doc = read_json(resp).await;
-    assert_eq!(openapi_doc["info"]["title"], "Lecto API");
-
-    let resp = app
-        .clone()
-        .oneshot(Request::get("/admin").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    // 1. Fresh boot -> embedded SPA & needs_setup = true
+    let resp = app.clone().oneshot(Request::get("/admin").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let spa_html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(spa_html.contains("<div id=\"root\">"));
 
-    let resp = app
-        .clone()
-        .oneshot(Request::get("/api/v1/auth/status").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(Request::get("/api/v1/auth/status").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let st = read_json(resp).await;
-    assert_eq!(st["needs_setup"], true);
+    assert_eq!(read_json(resp).await["needs_setup"], true);
 
-    // 2. Setup first admin
+    // 2. Setup first admin; repeat setup must fail 403
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/setup")
+            Request::builder().method(Method::POST).uri("/api/v1/auth/setup")
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "username": "alex",
-                        "display_name": "Alex",
-                        "password": "password123"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+                .body(Body::from(json!({"username":"alex","display_name":"Alex","password":"password123"}).to_string())).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let admin_cookie = extract_session_cookie(&resp);
-    let admin_dto = read_json(resp).await;
-    assert_eq!(admin_dto["role"], "admin");
+    assert_eq!(read_json(resp).await["role"], "admin");
 
-    // Second setup attempt must fail with 403
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/setup")
+            Request::builder().method(Method::POST).uri("/api/v1/auth/setup")
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"username":"evil","display_name":"Evil","password":"password123"})
-                        .to_string(),
-                ))
-                .unwrap(),
+                .body(Body::from(json!({"username":"evil","display_name":"Evil","password":"password123"}).to_string())).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Admin creates invite link, member joins
+    // 3. Invite & accept -> member cookie; member forbidden on /admin/users
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/admin/invites")
-                .header(COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let inv = read_json(resp).await;
-    let inv_token = inv["token"].as_str().unwrap().to_string();
+        .oneshot(Request::builder().method(Method::POST).uri("/api/v1/admin/invites").header(COOKIE, &admin_cookie).body(Body::empty()).unwrap())
+        .await.unwrap();
+    let inv_token = read_json(resp).await["token"].as_str().unwrap().to_string();
 
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/invites/{inv_token}/accept"))
+            Request::builder().method(Method::POST).uri(format!("/api/v1/invites/{inv_token}/accept"))
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "username": "lin",
-                        "display_name": "Lin",
-                        "password": "password456"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+                .body(Body::from(json!({"username":"lin","display_name":"Lin","password":"password456"}).to_string())).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let member_cookie = extract_session_cookie(&resp);
 
-    // 4. Member is strictly forbidden from admin endpoints
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/admin/users")
-                .header(COOKIE, &member_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .oneshot(Request::get("/api/v1/admin/users").header(COOKIE, &member_cookie).body(Body::empty()).unwrap())
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 5. Admin uploads English EPUB
+    // 4. Upload English EPUB & verify preflight + SHA-256 deduplication
     let en_epub = build_sample_epub(
         "The Glass Meridian",
         "Clara Vance",
@@ -282,26 +189,16 @@ async fn m1_end_to_end_auth_admin_upload_preflight_and_library_isolation() {
         "Mira rested her palm on the brass railing and watched Master Vaelen align the meridian lens toward the pale northern ridge with deliberate grace.",
     );
     let boundary = "----LectoTestBoundary";
-    let mp = build_multipart_body(
-        boundary,
-        "files",
-        "meridian.epub",
-        "application/epub+zip",
-        &en_epub,
-    );
+    let mp = build_multipart_body(boundary, "files", "meridian.epub", "application/epub+zip", &en_epub);
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/admin/books/upload")
+            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
                 .header(COOKIE, &admin_cookie)
                 .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp.clone()))
-                .unwrap(),
+                .body(Body::from(mp.clone())).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let up = read_json(resp).await;
     assert_eq!(up["results"][0]["duplicate"], false);
@@ -309,209 +206,100 @@ async fn m1_end_to_end_auth_admin_upload_preflight_and_library_isolation() {
     assert_eq!(up["results"][0]["book"]["has_cover"], true);
     assert_eq!(up["results"][0]["preflight"]["detected_language"], "en");
     assert_eq!(up["results"][0]["preflight"]["same_language"], false);
-    assert_eq!(up["results"][0]["preflight"]["skipped_chapters"], 1); // cover page skipped
+    assert_eq!(up["results"][0]["preflight"]["skipped_chapters"], 1);
     assert_eq!(up["results"][0]["preflight"]["translatable_chapters"], 1);
     let book_id = up["results"][0]["book"]["id"].as_str().unwrap().to_string();
 
-    // 6. Duplicate upload -> SHA-256 deduplicated
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/admin/books/upload")
+            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
                 .header(COOKIE, &admin_cookie)
                 .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp))
-                .unwrap(),
+                .body(Body::from(mp)).unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+        .await.unwrap();
     let dup = read_json(resp).await;
     assert_eq!(dup["results"][0]["duplicate"], true);
     assert_eq!(dup["results"][0]["book"]["id"], book_id);
 
-    // 7. Upload Chinese EPUB (even with wrong OPF lang="en") -> whatlang detects zh & same_language=true!
+    // 5. Upload Chinese EPUB with wrong OPF lang="en" -> whatlang detects zh
     let zh_epub = build_sample_epub(
-        "冬日旅人笔记",
-        "林清远",
-        "en", // Intentionally wrong OPF metadata to verify whatlang body detection!
+        "冬日旅人笔记", "林清远", "en",
         "清晨六点半的古道最安静，青石板上还浮着昨夜山岚凝成的一层薄润，每一步都能听见溪水在竹林深处转弯的声响。",
         "窗外雪落无声，案头台灯将旧地图照得一片暖黄，茶壶里的热水正轻轻冒着白气，让人只想安安静静地读完这一卷。",
     );
-    let mp_zh = build_multipart_body(
-        boundary,
-        "files",
-        "winter_notes.epub",
-        "application/epub+zip",
-        &zh_epub,
-    );
+    let mp_zh = build_multipart_body(boundary, "files", "winter_notes.epub", "application/epub+zip", &zh_epub);
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/admin/books/upload")
+            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
                 .header(COOKIE, &admin_cookie)
                 .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp_zh))
-                .unwrap(),
+                .body(Body::from(mp_zh)).unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+        .await.unwrap();
     let up_zh = read_json(resp).await;
     assert_eq!(up_zh["results"][0]["preflight"]["detected_language"], "zh");
     assert_eq!(up_zh["results"][0]["preflight"]["same_language"], true);
     assert_eq!(up_zh["results"][0]["preflight"]["estimated_tokens_min"], 0);
     let zh_book_id = up_zh["results"][0]["book"]["id"].as_str().unwrap().to_string();
 
-    // 8. Admin edits metadata & tags; verify Range request on EPUB file
+    // 6. Metadata/tags update & Range request
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::PATCH)
-                .uri(format!("/api/v1/admin/books/{book_id}"))
-                .header(COOKIE, &admin_cookie)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "tags": ["sci-fi", "精读"] }).to_string(),
-                ))
-                .unwrap(),
+            Request::builder().method(Method::PATCH).uri(format!("/api/v1/admin/books/{book_id}"))
+                .header(COOKIE, &admin_cookie).header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"tags": ["sci-fi", "精读"]}).to_string())).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/books/{book_id}/file"))
-                .header(COOKIE, &member_cookie)
-                .header(RANGE, "bytes=0-19")
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!("/api/v1/books/{book_id}/file"))
+                .header(COOKIE, &member_cookie).header(RANGE, "bytes=0-19").body(Body::empty()).unwrap(),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-    let chunk = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(chunk.len(), 20);
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().len(), 20);
 
-    // 9. Per-user shelf & reading state isolation
+    // 7. Per-user shelf & reading state isolation
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/shelves")
-                .header(COOKIE, &member_cookie)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"name": "Lin's Night Reads"}).to_string()))
-                .unwrap(),
+            Request::builder().method(Method::POST).uri("/api/v1/shelves")
+                .header(COOKIE, &member_cookie).header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name": "Lin's Night Reads"}).to_string())).unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+        .await.unwrap();
     let shelf_id = read_json(resp).await["id"].as_str().unwrap().to_string();
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/api/v1/shelves/{shelf_id}/books/{book_id}"))
-                .header(COOKIE, &member_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::PUT).uri(format!("/api/v1/shelves/{shelf_id}/books/{book_id}")).header(COOKIE, &member_cookie).body(Body::empty()).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::PUT).uri(format!("/api/v1/books/{book_id}/state")).header(COOKIE, &member_cookie).header(CONTENT_TYPE, "application/json").body(Body::from(json!({"status": "reading", "total_progression": 0.42}).to_string())).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/api/v1/books/{book_id}/state"))
-                .header(COOKIE, &member_cookie)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "status": "reading", "total_progression": 0.42 }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // Verify Admin still sees unread & 0 personal shelves
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/books/{book_id}"))
-                .header(COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let admin_view = read_json(resp).await;
+    let admin_view = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap()).await;
     assert_eq!(admin_view["state"]["status"], "unread");
     assert_eq!(admin_view["shelf_ids"].as_array().unwrap().len(), 0);
 
-    // Verify Member sees reading & 1 shelf
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/books/{book_id}"))
-                .header(COOKIE, &member_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let member_view = read_json(resp).await;
+    let member_view = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{book_id}")).header(COOKIE, &member_cookie).body(Body::empty()).unwrap()).await.unwrap()).await;
     assert_eq!(member_view["state"]["status"], "reading");
     assert_eq!(member_view["shelf_ids"][0], shelf_id);
 
-    // 10. Delete Chinese book & verify blob removed
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/books/{zh_book_id}"))
-                .header(COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let zh_sha = read_json(resp).await["sha256"].as_str().unwrap().to_string();
+    // 8. Delete Chinese book & verify real LocalFsStore blob removed
+    let zh_sha = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{zh_book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap()).await["sha256"].as_str().unwrap().to_string();
     assert!(storage.exists(BlobKind::Book, &format!("{zh_sha}.epub")).await.unwrap());
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!("/api/v1/admin/books/{zh_book_id}"))
-                .header(COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(Request::builder().method(Method::DELETE).uri(format!("/api/v1/admin/books/{zh_book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap().status(),
+        StatusCode::OK
+    );
     assert!(!storage.exists(BlobKind::Book, &format!("{zh_sha}.epub")).await.unwrap());
 }

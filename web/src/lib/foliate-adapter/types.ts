@@ -1,9 +1,14 @@
+import type { HighlightColor, TocItem, TranslatedBlockDto } from '@/lib/api/client';
+
+export type { HighlightColor, TocItem };
+export type TranslatedBlockInput = TranslatedBlockDto;
+export type AdapterTocItem = TocItem;
+
 export type BilingualMode = 'original' | 'dual' | 'translated';
 export type ReaderTheme = 'paper' | 'sepia' | 'sage' | 'night';
 export type ReaderFont = 'serif' | 'sans' | 'kai';
 export type ReaderLayout = 'single' | 'two-col' | 'scroll';
 export type ReaderMargin = 'narrow' | 'medium' | 'wide';
-export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple';
 
 export interface TypographyPrefs {
   theme: ReaderTheme;
@@ -29,12 +34,6 @@ export interface PlainTranslatableBlock {
   text: string;
 }
 
-export interface TranslatedBlockInput {
-  block_index: number;
-  source_hash: string;
-  translated_text: string;
-}
-
 export interface AdapterLocator {
   cfi: string;
   spineHref: string;
@@ -43,31 +42,21 @@ export interface AdapterLocator {
   sectionCount: number;
   progression: number;
   totalProgression: number;
-  /** Paginated screen page within current chapter (1-indexed), null in scrolled mode */
   chapterPage: number | null;
-  /** Total screen pages within current chapter, null in scrolled mode */
   chapterPages: number | null;
-  /** Print-edition page label from EPUB 3 `page-list` (e.g. "2", "iv"), if present */
   printPage: string | null;
-  /** Final print-edition page label in book's `page-list` (e.g. "131"), if present */
   printPageTotal: string | null;
-  /** Current chapter read/total word or CJK-character progress */
   chapterReadCount: number;
   chapterTotalCount: number;
   chapterCountUnit: '词' | '字';
-  /** Estimated reading minutes remaining in current chapter */
   chapterMinutesLeft: number | null;
-  /** Kindle-style book location (1-indexed) */
   locationCurrent: number | null;
   locationTotal: number | null;
 }
 
 export interface ChapterLoadMeta {
   spineHref: string;
-  sectionIndex: number;
-  chapterTitle: string;
   blockCount: number;
-  blocks: PlainTranslatableBlock[];
 }
 
 export interface AdapterHighlight {
@@ -79,7 +68,6 @@ export interface AdapterHighlight {
   prefix_context: string;
   suffix_context: string;
   color: string;
-  note?: string;
 }
 
 export interface ViewportRect {
@@ -106,12 +94,6 @@ export interface TextSelectionEvent {
 export interface HighlightClickEvent {
   highlightId: string;
   rect: ViewportRect;
-}
-
-export interface AdapterTocItem {
-  title: string;
-  href: string;
-  children: AdapterTocItem[];
 }
 
 export interface AdapterCallbacks {

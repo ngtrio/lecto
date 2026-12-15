@@ -21,7 +21,7 @@ FROM rust:1-slim-bookworm AS backend-builder
 WORKDIR /app
 
 # libsqlite3-sys (bundled SQLite via sqlx-sqlite) and ring require a C toolchain.
-# Pure rustls is used for TLS (sea-orm & reqwest), so libssl-dev is not required.
+# Pure rustls is used for TLS (reqwest), so libssl-dev is not required.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
@@ -31,16 +31,13 @@ RUN apt-get update \
 # Pre-compile and cache third-party dependencies independently from source edits
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml ./backend/Cargo.toml
-COPY backend/migration/Cargo.toml ./backend/migration/Cargo.toml
 
-RUN mkdir -p backend/src/bin backend/migration/src \
-    && echo "pub fn _dummy() {}" > backend/migration/src/lib.rs \
+RUN mkdir -p backend/src \
     && echo "pub fn _dummy() {}" > backend/src/lib.rs \
     && echo "fn main() {}" > backend/src/main.rs \
-    && echo "fn main() {}" > backend/src/bin/gen_openapi.rs \
     && cargo build --release --locked --bin lecto \
-    && cargo clean --release -p lecto-backend -p lecto-migration \
-    && rm -rf backend/src backend/migration/src
+    && cargo clean --release -p lecto-backend \
+    && rm -rf backend/src
 
 # Copy real backend sources and compiled frontend bundle for rust-embed
 COPY backend/ ./backend/

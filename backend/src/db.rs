@@ -1,34 +1,48 @@
+use std::str::FromStr;
 use std::time::Duration;
 
-use lecto_migration::{Migrator, MigratorTrait};
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
 
-pub async fn init_db(database_url: &str) -> anyhow::Result<DatabaseConnection> {
-    let is_sqlite = database_url.starts_with("sqlite:");
-    let mut opt = ConnectOptions::new(database_url.to_string());
+use crate::error::{AppError, AppResult};
 
-    if is_sqlite {
-        // SQLite WAL allows single writer; converging pool to 1 connection prevents
-        // BEGIN DEFERRED -> write upgrade SQLITE_BUSY races across async tasks.
-        opt.max_connections(1)
-            .min_connections(1)
-            .acquire_timeout(Duration::from_secs(10));
-    } else {
-        opt.max_connections(16)
-            .min_connections(2)
-            .acquire_timeout(Duration::from_secs(10));
-    }
-    opt.sqlx_logging(false);
+pub type DbPool = SqlitePool;
 
-    let db = Database::connect(opt).await?;
+pub async fn init_db(database_url: &str) -> anyhow::Result<DbPool> {
+    let opts = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+    // Single-connection pool prevents SQLite BEGIN DEFERRED -> write upgrade SQLITE_BUSY races.
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(opts)
+        .await?;
 
-    if db.get_database_backend() == DbBackend::Sqlite {
-        db.execute_unprepared("PRAGMA journal_mode = WAL;").await?;
-        db.execute_unprepared("PRAGMA synchronous = NORMAL;").await?;
-        db.execute_unprepared("PRAGMA busy_timeout = 5000;").await?;
-        db.execute_unprepared("PRAGMA foreign_keys = ON;").await?;
-    }
+    sqlx::raw_sql(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )
+    .execute(&db)
+    .await?;
 
-    Migrator::up(&db, None).await?;
+    sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
     Ok(db)
+}
+
+pub async fn ensure_book_exists(db: &DbPool, book_id: &str) -> AppResult<()> {
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
+        .bind(book_id)
+        .fetch_optional(db)
+        .await?;
+    exists.map(|_| ()).ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))
+}
+
+pub fn normalize_bilingual_mode(raw: &str) -> String {
+    match raw {
+        "original" | "dual" | "translated" => raw.to_string(),
+        "mask" => "dual".to_string(),
+        _ => "original".to_string(),
+    }
 }

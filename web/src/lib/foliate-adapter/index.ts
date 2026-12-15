@@ -1,54 +1,15 @@
 export { FoliateAdapter, normalizeRelHref } from './FoliateAdapter';
-export {
-  countReadableUnits,
-  extractBlocksFromDocument,
-  extractBlocksFromHtml,
-  matchTranslatedBlocks,
-  normalizeWhitespace,
-  sha256Hex,
-  sha256Hex16,
-} from './blockExtractor';
-export {
-  anchorByTextQuoteSelector,
-  extractTextQuoteContext,
-  filteredCfiToRange,
-  findContainingBlockIndex,
-  isInsideLectoTr,
-  LECTO_BLOCK_ATTR,
-  LECTO_TR_ATTR,
-  lectoCfiFilter,
-  rangeToFilteredCfi,
-  resolveHighlightRange,
-  sanitizeRangeForOriginalDom,
-} from './cfiFilter';
-export {
-  HIGHLIGHT_COLORS,
-  READER_FONT_STACKS,
-  READER_THEMES,
-  buildReaderStylesheet,
-  mountBilingualPlaceholders,
-  applyTranslationsToDocument,
-  clearChapterTranslationsInDoc,
-  setChapterSkeletonLoading,
-  setDocumentBilingualMode,
-} from './bilingualLayer';
+export { HIGHLIGHT_COLORS, READER_THEMES } from './bilingualLayer';
 export type {
-  AdapterCallbacks,
-  AdapterHighlight,
   AdapterLocator,
   AdapterTocItem,
   BilingualMode,
   ChapterLoadMeta,
-  ExtractedBlock,
-  HighlightClickEvent,
   HighlightColor,
-  PlainTranslatableBlock,
   ReaderFont,
   ReaderLayout,
   ReaderMargin,
   ReaderTheme,
-  TextSelectionEvent,
-  TranslatedBlockInput,
   TypographyPrefs,
   ViewportRect,
 } from './types';

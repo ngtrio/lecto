@@ -1,5 +1,5 @@
 [workspace]
-members = ["backend", "backend/migration"]
+members = ["backend"]
 resolver = "2"
 
 [workspace.package]

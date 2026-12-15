@@ -1,36 +1,34 @@
 use std::sync::Arc;
 
-use sea_orm::DatabaseConnection;
-
 use crate::config::AppConfig;
-use crate::llm::{BisectionOptions, LlmAdapter, OpenAiCompatibleAdapter};
-use crate::storage::BlobStore;
+use crate::db::DbPool;
+use crate::llm::{BisectionOptions, LlmClient};
+use crate::storage::LocalFsStore;
 use crate::translation::TranslationService;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: DatabaseConnection,
-    pub storage: Arc<dyn BlobStore>,
+    pub db: DbPool,
+    pub storage: Arc<LocalFsStore>,
     pub config: AppConfig,
-    pub llm: Arc<dyn LlmAdapter>,
+    pub llm: Arc<LlmClient>,
     pub translation: Arc<TranslationService>,
 }
 
 impl AppState {
-    pub fn new(db: DatabaseConnection, storage: Arc<dyn BlobStore>, config: AppConfig) -> Self {
-        let llm: Arc<dyn LlmAdapter> = Arc::new(OpenAiCompatibleAdapter::new());
-        Self::with_llm(db, storage, config, llm, 2, BisectionOptions::default())
+    pub fn new(db: DbPool, storage: Arc<LocalFsStore>, config: AppConfig) -> Self {
+        Self::with_options(db, storage, config, 2, BisectionOptions::default())
     }
 
-    pub fn with_llm(
-        db: DatabaseConnection,
-        storage: Arc<dyn BlobStore>,
+    pub fn with_options(
+        db: DbPool,
+        storage: Arc<LocalFsStore>,
         config: AppConfig,
-        llm: Arc<dyn LlmAdapter>,
         max_concurrency: usize,
         bisection_opts: BisectionOptions,
     ) -> Self {
-        let translation = TranslationService::with_options(
+        let llm = Arc::new(LlmClient::new());
+        let translation = TranslationService::new(
             db.clone(),
             Arc::clone(&storage),
             Arc::clone(&llm),
@@ -38,12 +36,6 @@ impl AppState {
             max_concurrency,
             bisection_opts,
         );
-        Self {
-            db,
-            storage,
-            config,
-            llm,
-            translation,
-        }
+        Self { db, storage, config, llm, translation }
     }
 }

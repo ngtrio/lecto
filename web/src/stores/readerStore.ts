@@ -1,19 +1,9 @@
 import { create } from 'zustand';
-import type {
-  AdapterLocator,
-  BilingualMode,
-  HighlightColor,
-  ViewportRect,
-} from '@/lib/foliate-adapter';
+import type { AdapterLocator, BilingualMode, HighlightColor, ViewportRect } from '@/lib/foliate-adapter';
 
 export type ReaderDrawerTab = 'toc' | 'highlights' | 'glossary' | 'appearance';
 export type SelectionPanel = null | 'note' | 'ai' | 'glossary';
 
-/**
- * Read-only chapter translation cache status observed by the foreground reader.
- * Translation jobs are exclusively triggered from Admin; the reader never triggers
- * chapter/book translation on its own.
- */
 export interface ChapterCacheStatus {
   spineHref: string;
   state: 'loading' | 'ready' | 'partial' | 'uncached';
@@ -35,16 +25,12 @@ export interface ReaderSelectionState {
   highlightId: string | null;
   color: HighlightColor;
   panel: SelectionPanel;
-  noteDraft: string;
+  initialNote: string;
   aiText: string;
   aiKind: string;
   aiStreaming: boolean;
   aiError: string | null;
   aiNoKey: boolean;
-  glossarySourceDraft: string;
-  glossaryTargetDraft: string;
-  glossaryNoteDraft: string;
-  glossaryStatusDraft: 'confirmed' | 'locked';
 }
 
 export interface JumpUndoSnapshot {
@@ -54,13 +40,10 @@ export interface JumpUndoSnapshot {
   totalProgression: number;
 }
 
-interface ReaderStoreState {
-  bookId: string | null;
+interface ReaderStoreData {
   immersive: boolean;
   bilingualMode: BilingualMode;
   activeDrawer: ReaderDrawerTab | null;
-  highlightColorFilter: 'all' | HighlightColor;
-  highlightSearch: string;
   glossaryDirty: boolean;
   previousJumpLocator: JumpUndoSnapshot | null;
   chapterCacheStatus: ChapterCacheStatus | null;
@@ -68,35 +51,20 @@ interface ReaderStoreState {
   currentLocator: AdapterLocator | null;
   cachedSpineHrefs: string[];
   showImmersiveFooter: boolean;
-
-  resetForBook: (bookId: string, initialMode?: BilingualMode, cachedHrefs?: string[]) => void;
-  setImmersive: (immersive: boolean) => void;
-  toggleImmersive: () => void;
-  setBilingualMode: (mode: BilingualMode) => void;
-  setActiveDrawer: (drawer: ReaderDrawerTab | null) => void;
-  toggleDrawer: (drawer: ReaderDrawerTab) => void;
-  setHighlightColorFilter: (color: 'all' | HighlightColor) => void;
-  setHighlightSearch: (q: string) => void;
-  setGlossaryDirty: (dirty: boolean) => void;
-  setPreviousJumpLocator: (snap: JumpUndoSnapshot | null) => void;
-  setChapterCacheStatus: (status: ChapterCacheStatus | null) => void;
-  dismissChapterCacheNotice: () => void;
-  setSelection: (selection: ReaderSelectionState | null) => void;
-  patchSelection: (patch: Partial<ReaderSelectionState>) => void;
-  appendSelectionAiDelta: (delta: string) => void;
-  setCurrentLocator: (locator: AdapterLocator | null) => void;
-  setCachedSpineHrefs: (hrefs: string[]) => void;
-  markSpineHrefCached: (href: string) => void;
-  setShowImmersiveFooter: (show: boolean) => void;
 }
 
-export const useReaderStore = create<ReaderStoreState>((set) => ({
-  bookId: null,
+interface ReaderStoreState extends ReaderStoreData {
+  resetForBook: (initialMode?: BilingualMode, cachedHrefs?: string[]) => void;
+  toggleDrawer: (drawer: ReaderDrawerTab) => void;
+  patchSelection: (patch: Partial<ReaderSelectionState>) => void;
+  appendSelectionAiDelta: (delta: string) => void;
+  markSpineHrefCached: (href: string) => void;
+}
+
+const INITIAL: ReaderStoreData = {
   immersive: false,
   bilingualMode: 'original',
   activeDrawer: null,
-  highlightColorFilter: 'all',
-  highlightSearch: '',
   glossaryDirty: false,
   previousJumpLocator: null,
   chapterCacheStatus: null,
@@ -104,57 +72,21 @@ export const useReaderStore = create<ReaderStoreState>((set) => ({
   currentLocator: null,
   cachedSpineHrefs: [],
   showImmersiveFooter: true,
+};
 
-  resetForBook: (bookId, initialMode = 'original', cachedHrefs = []) =>
-    set({
-      bookId,
-      immersive: false,
-      bilingualMode: initialMode,
-      activeDrawer: null,
-      highlightColorFilter: 'all',
-      highlightSearch: '',
-      glossaryDirty: false,
-      previousJumpLocator: null,
-      chapterCacheStatus: null,
-      selection: null,
-      currentLocator: null,
-      cachedSpineHrefs: cachedHrefs,
-    }),
-
-  setImmersive: (immersive) => set({ immersive }),
-  toggleImmersive: () => set((s) => ({ immersive: !s.immersive })),
-  setBilingualMode: (bilingualMode) => set({ bilingualMode }),
-  setActiveDrawer: (activeDrawer) => set({ activeDrawer }),
+export const useReaderStore = create<ReaderStoreState>((set) => ({
+  ...INITIAL,
+  resetForBook: (initialMode = 'original', cachedHrefs = []) =>
+    set({ ...INITIAL, bilingualMode: initialMode, cachedSpineHrefs: cachedHrefs }),
   toggleDrawer: (drawer) =>
     set((s) => ({
       activeDrawer: s.activeDrawer === drawer ? null : drawer,
       immersive: s.activeDrawer === drawer ? s.immersive : false,
     })),
-  setHighlightColorFilter: (highlightColorFilter) => set({ highlightColorFilter }),
-  setHighlightSearch: (highlightSearch) => set({ highlightSearch }),
-  setGlossaryDirty: (glossaryDirty) => set({ glossaryDirty }),
-  setPreviousJumpLocator: (previousJumpLocator) => set({ previousJumpLocator }),
-  setChapterCacheStatus: (chapterCacheStatus) => set({ chapterCacheStatus }),
-  dismissChapterCacheNotice: () =>
-    set((s) =>
-      s.chapterCacheStatus
-        ? { chapterCacheStatus: { ...s.chapterCacheStatus, dismissed: true } }
-        : s,
-    ),
-  setSelection: (selection) => set({ selection }),
   patchSelection: (patch) =>
     set((s) => (s.selection ? { selection: { ...s.selection, ...patch } } : s)),
   appendSelectionAiDelta: (delta) =>
-    set((s) =>
-      s.selection ? { selection: { ...s.selection, aiText: s.selection.aiText + delta } } : s,
-    ),
-  setCurrentLocator: (currentLocator) => set({ currentLocator }),
-  setCachedSpineHrefs: (cachedSpineHrefs) => set({ cachedSpineHrefs }),
+    set((s) => (s.selection ? { selection: { ...s.selection, aiText: s.selection.aiText + delta } } : s)),
   markSpineHrefCached: (href) =>
-    set((s) =>
-      s.cachedSpineHrefs.includes(href)
-        ? s
-        : { cachedSpineHrefs: [...s.cachedSpineHrefs, href] },
-    ),
-  setShowImmersiveFooter: (showImmersiveFooter) => set({ showImmersiveFooter }),
+    set((s) => (s.cachedSpineHrefs.includes(href) ? s : { cachedSpineHrefs: [...s.cachedSpineHrefs, href] })),
 }));

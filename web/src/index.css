@@ -12,7 +12,6 @@
   --ink-secondary: #645E54;
   --ink-muted: #989082;
   --accent: #A65D37;
-  --accent-hover: #8E4D2B;
   --accent-soft: #F4E7DE;
   --btn-ink: #24211D;
   --btn-ink-text: #FAF8F4;
@@ -20,16 +19,6 @@
   --danger-soft: #FBECEB;
   --success: #357A54;
   --success-soft: #E8F4ED;
-  --hl-yellow: rgba(250, 214, 110, 0.45);
-  --hl-green: rgba(154, 218, 175, 0.44);
-  --hl-blue: rgba(154, 198, 245, 0.44);
-  --hl-pink: rgba(242, 174, 196, 0.44);
-  --hl-purple: rgba(198, 176, 244, 0.44);
-  --hl-yellow-bar: #D9A126;
-  --hl-green-bar: #3F9A64;
-  --hl-blue-bar: #4A83C8;
-  --hl-pink-bar: #C96085;
-  --hl-purple-bar: #8865C9;
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
   --font-serif: "Newsreader", "Literata", Georgia, "Songti SC", "STSong", "Noto Serif SC", serif;
 }
@@ -46,7 +35,6 @@
   --ink-secondary: #A59C8F;
   --ink-muted: #726A5F;
   --accent: #D48A5E;
-  --accent-hover: #E09C73;
   --accent-soft: #33251D;
   --btn-ink: #ECE7DE;
   --btn-ink-text: #161513;
@@ -54,20 +42,9 @@
   --danger-soft: #381F1D;
   --success: #61B383;
   --success-soft: #1B3025;
-  --hl-yellow: rgba(230, 185, 65, 0.28);
-  --hl-green: rgba(92, 176, 122, 0.28);
-  --hl-blue: rgba(94, 152, 224, 0.28);
-  --hl-pink: rgba(214, 118, 152, 0.28);
-  --hl-purple: rgba(156, 128, 220, 0.28);
 }
 
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
+html, body, #root {
   height: 100%;
   margin: 0;
   padding: 0;
@@ -77,31 +54,28 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.font-editorial {
-  font-family: var(--font-serif);
+.font-editorial { font-family: var(--font-serif); }
+
+@layer components {
+  .lecto-input {
+    @apply w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)];
+  }
+  .lecto-label {
+    @apply mb-1 block text-[12px] font-medium text-[var(--ink-secondary)];
+  }
+  .lecto-btn-ink {
+    background: var(--btn-ink);
+    color: var(--btn-ink-text);
+  }
 }
 
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 999px;
-}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
 
 @keyframes lecto-pulse {
-  0%, 100% {
-    opacity: 0.35;
-    transform: scale(0.85);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.18);
-  }
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.18); }
 }
 
 .lecto-pulse-dot {
@@ -114,12 +88,8 @@ body,
 }
 
 @keyframes lecto-stripe-slide {
-  from {
-    background-position: 0 0;
-  }
-  to {
-    background-position: 24px 0;
-  }
+  from { background-position: 0 0; }
+  to { background-position: 24px 0; }
 }
 
 .lecto-batch-stripe {

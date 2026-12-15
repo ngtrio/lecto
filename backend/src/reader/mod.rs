@@ -2,6 +2,7 @@
 //! and pure-function Obsidian-friendly Markdown export.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -11,21 +12,20 @@ use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::auth::{AuthUser, OkResponse};
-use crate::entities::{books, highlights, user_book_states};
+use crate::db::ensure_book_exists;
 use crate::epub::TocItem;
 use crate::error::{AppError, AppResult};
-use crate::library::ReadingStateDto;
+use crate::library::{load_book, ReadingStateDto};
 use crate::state::AppState;
 
 pub const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct HighlightDto {
     pub id: String,
     pub book_id: String,
@@ -42,33 +42,15 @@ pub struct HighlightDto {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<highlights::Model> for HighlightDto {
-    fn from(m: highlights::Model) -> Self {
-        Self {
-            id: m.id,
-            book_id: m.book_id,
-            spine_href: m.spine_href,
-            chapter_title: m.chapter_title,
-            cfi: m.cfi,
-            block_index: m.block_index,
-            quoted_text: m.quoted_text,
-            prefix_context: m.prefix_context,
-            suffix_context: m.suffix_context,
-            color: m.color,
-            note: m.note,
-            created_at: m.created_at,
-            updated_at: m.updated_at,
-        }
-    }
-}
+const HIGHLIGHT_COLS: &str = "id, book_id, spine_href, chapter_title, cfi, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at, updated_at";
 
-#[derive(Debug, Deserialize, IntoParams)]
+#[derive(Debug, Deserialize)]
 pub struct ListHighlightsQuery {
     pub color: Option<String>,
     pub spine_href: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub struct CreateHighlightRequest {
     pub spine_href: String,
     pub chapter_title: Option<String>,
@@ -81,7 +63,7 @@ pub struct CreateHighlightRequest {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize)]
 pub struct UpdateHighlightRequest {
     pub color: Option<String>,
     pub note: Option<String>,
@@ -96,16 +78,16 @@ pub struct BookExportMeta {
 }
 
 fn validate_color(color: &str) -> AppResult<&'static str> {
-    match color.trim().to_ascii_lowercase().as_str() {
-        "yellow" => Ok("yellow"),
-        "green" => Ok("green"),
-        "blue" => Ok("blue"),
-        "pink" => Ok("pink"),
-        "purple" => Ok("purple"),
-        _ => Err(AppError::BadRequest(
-            "无效的高亮颜色，仅支持 yellow / green / blue / pink / purple".to_string(),
-        )),
-    }
+    let lower = color.trim().to_ascii_lowercase();
+    VALID_HIGHLIGHT_COLORS
+        .into_iter()
+        .find(|&c| c == lower)
+        .ok_or_else(|| AppError::BadRequest("无效的高亮颜色，仅支持 yellow / green / blue / pink / purple".into()))
+}
+
+fn require_non_empty<'a>(val: &'a str, msg: &str) -> AppResult<&'a str> {
+    let s = val.trim();
+    if s.is_empty() { Err(AppError::BadRequest(msg.into())) } else { Ok(s) }
 }
 
 fn flatten_toc_order(items: &[TocItem], out: &mut Vec<(String, String)>) {
@@ -118,24 +100,10 @@ fn flatten_toc_order(items: &[TocItem], out: &mut Vec<(String, String)>) {
     }
 }
 
-fn resolve_chapter_title_from_toc(toc: &[TocItem], spine_href: &str) -> Option<String> {
-    let target = spine_href.split('#').next().unwrap_or(spine_href).trim();
-    let mut flat = Vec::new();
-    flatten_toc_order(toc, &mut flat);
-    flat.into_iter()
-        .find(|(h, _)| h == target)
-        .map(|(_, title)| title)
-}
-
 fn yaml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', "")
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', "")
 }
 
-/// Pure function that formats a book's highlights & notes into Obsidian-friendly Markdown
-/// with YAML Frontmatter, chapter grouping, blockquotes, and note paragraphs.
 pub fn export_highlights_markdown(
     book: &BookExportMeta,
     toc: &[TocItem],
@@ -143,399 +111,272 @@ pub fn export_highlights_markdown(
     exported_at: DateTime<Utc>,
 ) -> String {
     let mut out = String::new();
-
-    // YAML Frontmatter
-    out.push_str("---\n");
-    out.push_str(&format!("title: \"{}\"\n", yaml_escape(&book.title)));
-    out.push_str(&format!("author: \"{}\"\n", yaml_escape(&book.authors)));
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "title: \"{}\"", yaml_escape(&book.title));
+    let _ = writeln!(out, "author: \"{}\"", yaml_escape(&book.authors));
     if !book.language.trim().is_empty() {
-        out.push_str(&format!("language: \"{}\"\n", yaml_escape(&book.language)));
+        let _ = writeln!(out, "language: \"{}\"", yaml_escape(&book.language));
     }
-    out.push_str(&format!(
-        "exported_at: \"{}\"\n",
-        exported_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    ));
-    out.push_str(&format!("highlights_count: {}\n", items.len()));
-    out.push_str("tags:\n  - lecto\n  - reading-notes\n");
-    out.push_str("---\n\n");
+    let _ = writeln!(out, "exported_at: \"{}\"", exported_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let _ = writeln!(out, "highlights_count: {}", items.len());
+    out.push_str("tags:\n  - lecto\n  - reading-notes\n---\n\n");
 
-    // Title & summary
-    out.push_str(&format!("# {}\n\n", book.title.trim()));
-    let author_display = if book.authors.trim().is_empty() {
-        "未知作者"
-    } else {
-        book.authors.trim()
-    };
-    out.push_str(&format!(
-        "> 作者：{} · 导出于 {} · 共 {} 条划线\n\n",
-        author_display,
-        exported_at.format("%Y-%m-%d"),
-        items.len()
-    ));
+    let author_display = if book.authors.trim().is_empty() { "未知作者" } else { book.authors.trim() };
+    let _ = writeln!(out, "# {}\n", book.title.trim());
+    let _ = writeln!(out, "> 作者：{} · 导出于 {} · 共 {} 条划线\n", author_display, exported_at.format("%Y-%m-%d"), items.len());
 
     if items.is_empty() {
         out.push_str("*暂无划线或笔记。*\n");
         return out;
     }
 
-    // Build chapter ordering map from TOC
     let mut toc_flat = Vec::new();
     flatten_toc_order(toc, &mut toc_flat);
-    let toc_order: HashMap<String, usize> = toc_flat
-        .iter()
-        .enumerate()
-        .map(|(i, (h, _))| (h.clone(), i))
-        .collect();
+    let toc_order: HashMap<String, usize> = toc_flat.iter().enumerate().map(|(i, (h, _))| (h.clone(), i)).collect();
     let toc_title: HashMap<String, String> = toc_flat.into_iter().collect();
 
-    // Group highlights by normalized spine_href
-    struct ChapterGroup<'a> {
-        title: String,
-        sort_key: (usize, usize),
-        entries: Vec<&'a HighlightDto>,
-    }
-
-    let mut group_idx_by_href: HashMap<String, usize> = HashMap::new();
-    let mut groups: Vec<ChapterGroup<'_>> = Vec::new();
-
-    for (first_seen, h) in items.iter().enumerate() {
-        let norm_href = h.spine_href.split('#').next().unwrap_or(&h.spine_href).trim().to_string();
-        if let Some(&idx) = group_idx_by_href.get(&norm_href) {
-            groups[idx].entries.push(h);
+    let mut idx_by_href: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<(String, (usize, usize), Vec<&HighlightDto>)> = Vec::new();
+    for (pos, h) in items.iter().enumerate() {
+        let href = h.spine_href.split('#').next().unwrap_or(&h.spine_href).trim().to_string();
+        if let Some(&idx) = idx_by_href.get(&href) {
+            groups[idx].2.push(h);
         } else {
             let title = if !h.chapter_title.trim().is_empty() {
                 h.chapter_title.trim().to_string()
-            } else if let Some(t) = toc_title.get(&norm_href) {
+            } else if let Some(t) = toc_title.get(&href) {
                 t.clone()
-            } else if !norm_href.is_empty() {
-                norm_href.clone()
+            } else if !href.is_empty() {
+                href.clone()
             } else {
-                "未分章节".to_string()
+                "未分章节".into()
             };
-            let toc_pos = toc_order.get(&norm_href).copied().unwrap_or(usize::MAX);
-            let idx = groups.len();
-            group_idx_by_href.insert(norm_href, idx);
-            groups.push(ChapterGroup {
-                title,
-                sort_key: (toc_pos, first_seen),
-                entries: vec![h],
-            });
+            let toc_pos = toc_order.get(&href).copied().unwrap_or(usize::MAX);
+            idx_by_href.insert(href, groups.len());
+            groups.push((title, (toc_pos, pos), vec![h]));
         }
     }
+    groups.sort_by_key(|g| g.1);
 
-    groups.sort_by_key(|g| g.sort_key);
-
-    for (g_idx, group) in groups.into_iter().enumerate() {
-        if g_idx > 0 {
-            out.push_str("\n---\n\n");
-        }
-        out.push_str(&format!("## {}\n\n", group.title));
-
-        for (e_idx, h) in group.entries.into_iter().enumerate() {
-            if e_idx > 0 {
-                out.push('\n');
-            }
+    for (g_idx, (title, _, entries)) in groups.into_iter().enumerate() {
+        if g_idx > 0 { out.push_str("\n---\n\n"); }
+        let _ = writeln!(out, "## {title}\n");
+        for (e_idx, h) in entries.into_iter().enumerate() {
+            if e_idx > 0 { out.push('\n'); }
             for line in h.quoted_text.trim().lines() {
                 let l = line.trim();
-                if l.is_empty() {
-                    out.push_str(">\n");
-                } else {
-                    out.push_str(&format!("> {l}\n"));
-                }
+                if l.is_empty() { out.push_str(">\n"); } else { let _ = writeln!(out, "> {l}"); }
             }
             out.push('\n');
-
             let note = h.note.trim();
             if !note.is_empty() {
-                out.push_str(note);
-                out.push_str("\n\n");
+                let _ = writeln!(out, "{note}\n");
             }
-
-            out.push_str(&format!(
-                "*({} · {})*\n",
-                h.color,
-                h.created_at.format("%Y-%m-%d %H:%M UTC")
-            ));
+            let _ = writeln!(out, "*({} · {})*", h.color, h.created_at.format("%Y-%m-%d %H:%M UTC"));
         }
     }
-
     out
 }
 
 fn sanitize_ascii_filename(title: &str) -> String {
     let cleaned: String = title
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else if c.is_whitespace() {
-                '-'
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else if c.is_whitespace() { '-' } else { '_' })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '_');
-    if trimmed.is_empty() {
-        "lecto-highlights".to_string()
-    } else {
-        trimmed.chars().take(64).collect()
-    }
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '-' | '_'));
+    if trimmed.is_empty() { "lecto-highlights".into() } else { trimmed.chars().take(64).collect() }
 }
 
-// ============================================================================
-// Handlers
-// ============================================================================
-
-#[utoipa::path(
-    get,
-    path = "/api/v1/books/{id}/state",
-    params(("id" = String, Path, description = "Book ID")),
-    responses((status = 200, body = ReadingStateDto)),
-    tag = "reader"
-)]
 pub async fn get_reading_state(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
 ) -> AppResult<Json<ReadingStateDto>> {
-    let _ = books::Entity::find_by_id(&book_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))?;
-
-    let found = user_book_states::Entity::find()
-        .filter(user_book_states::Column::UserId.eq(&user.id))
-        .filter(user_book_states::Column::BookId.eq(&book_id))
-        .one(&state.db)
-        .await?;
-
-    Ok(Json(found.map(ReadingStateDto::from).unwrap_or_default()))
+    ensure_book_exists(&state.db, &book_id).await?;
+    let found: Option<ReadingStateDto> = sqlx::query_as(
+        "SELECT status, locator_cfi, spine_href, progression, total_progression, bilingual_mode, last_read_at
+         FROM user_book_states WHERE user_id = ? AND book_id = ?",
+    )
+    .bind(&user.id)
+    .bind(&book_id)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(Json(found.map(ReadingStateDto::normalized).unwrap_or_default()))
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v1/books/{id}/highlights",
-    params(
-        ("id" = String, Path, description = "Book ID"),
-        ListHighlightsQuery
-    ),
-    responses((status = 200, body = Vec<HighlightDto>)),
-    tag = "reader"
-)]
 pub async fn list_highlights(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
     Query(query): Query<ListHighlightsQuery>,
 ) -> AppResult<Json<Vec<HighlightDto>>> {
-    let _ = books::Entity::find_by_id(&book_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))?;
+    ensure_book_exists(&state.db, &book_id).await?;
+    let color = query.color.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(validate_color).transpose()?;
+    let href = query.spine_href.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let mut q = highlights::Entity::find()
-        .filter(highlights::Column::UserId.eq(&user.id))
-        .filter(highlights::Column::BookId.eq(&book_id));
-
-    if let Some(color) = query.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let valid = validate_color(color)?;
-        q = q.filter(highlights::Column::Color.eq(valid));
-    }
-    if let Some(href) = query.spine_href.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        q = q.filter(highlights::Column::SpineHref.eq(href));
-    }
-
-    let rows = q
-        .order_by_asc(highlights::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
-
-    Ok(Json(rows.into_iter().map(HighlightDto::from).collect()))
+    let rows: Vec<HighlightDto> = sqlx::query_as(&format!(
+        "SELECT {HIGHLIGHT_COLS} FROM highlights
+         WHERE user_id = ? AND book_id = ?
+           AND (? IS NULL OR color = ?)
+           AND (? IS NULL OR spine_href = ?)
+         ORDER BY created_at ASC"
+    ))
+    .bind(&user.id)
+    .bind(&book_id)
+    .bind(color)
+    .bind(color)
+    .bind(href)
+    .bind(href)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows))
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v1/books/{id}/highlights",
-    params(("id" = String, Path, description = "Book ID")),
-    request_body = CreateHighlightRequest,
-    responses((status = 200, body = HighlightDto)),
-    tag = "reader"
-)]
 pub async fn create_highlight(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
     Json(req): Json<CreateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
-    let book = books::Entity::find_by_id(&book_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))?;
-
-    let spine_href = req.spine_href.trim();
-    if spine_href.is_empty() {
-        return Err(AppError::BadRequest("spine_href 不能为空".to_string()));
-    }
-    let cfi = req.cfi.trim();
-    if cfi.is_empty() {
-        return Err(AppError::BadRequest("cfi 不能为空".to_string()));
-    }
-    let quoted_text = req.quoted_text.trim();
-    if quoted_text.is_empty() {
-        return Err(AppError::BadRequest("高亮原文不能为空".to_string()));
-    }
-
-    let color = match req.color.as_deref() {
-        Some(c) if !c.trim().is_empty() => validate_color(c)?,
-        _ => "yellow",
+    let book = load_book(&state.db, &book_id).await?;
+    let spine_href = require_non_empty(&req.spine_href, "spine_href 不能为空")?;
+    let cfi = require_non_empty(&req.cfi, "cfi 不能为空")?;
+    let quoted_text = require_non_empty(&req.quoted_text, "高亮原文不能为空")?;
+    let color = match req.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => validate_color(c)?,
+        None => "yellow",
     };
 
     let chapter_title = match req.chapter_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => t.to_string(),
         None => {
-            let toc: Vec<TocItem> = serde_json::from_value(book.toc_json).unwrap_or_default();
-            resolve_chapter_title_from_toc(&toc, spine_href).unwrap_or_default()
+            let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
+            let target = spine_href.split('#').next().unwrap_or(spine_href).trim();
+            let mut flat = Vec::new();
+            flatten_toc_order(&toc, &mut flat);
+            flat.into_iter().find(|(h, _)| h == target).map(|(_, t)| t).unwrap_or_default()
         }
     };
 
+    let id = Uuid::now_v7().to_string();
     let now = Utc::now();
-    let created = highlights::ActiveModel {
-        id: Set(Uuid::now_v7().to_string()),
-        user_id: Set(user.id),
-        book_id: Set(book_id),
-        spine_href: Set(spine_href.to_string()),
-        chapter_title: Set(chapter_title),
-        cfi: Set(cfi.to_string()),
-        block_index: Set(req.block_index),
-        quoted_text: Set(quoted_text.to_string()),
-        prefix_context: Set(req.prefix_context.unwrap_or_default()),
-        suffix_context: Set(req.suffix_context.unwrap_or_default()),
-        color: Set(color.to_string()),
-        note: Set(req.note.unwrap_or_default().trim().to_string()),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
+    let prefix = req.prefix_context.unwrap_or_default();
+    let suffix = req.suffix_context.unwrap_or_default();
+    let note = req.note.unwrap_or_default().trim().to_string();
+
+    sqlx::query(
+        "INSERT INTO highlights (id, user_id, book_id, spine_href, chapter_title, cfi, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&user.id)
+    .bind(&book_id)
+    .bind(spine_href)
+    .bind(&chapter_title)
+    .bind(cfi)
+    .bind(req.block_index)
+    .bind(quoted_text)
+    .bind(&prefix)
+    .bind(&suffix)
+    .bind(color)
+    .bind(&note)
+    .bind(now)
+    .bind(now)
+    .execute(&state.db)
     .await?;
 
-    Ok(Json(HighlightDto::from(created)))
+    Ok(Json(HighlightDto {
+        id,
+        book_id,
+        spine_href: spine_href.into(),
+        chapter_title,
+        cfi: cfi.into(),
+        block_index: req.block_index,
+        quoted_text: quoted_text.into(),
+        prefix_context: prefix,
+        suffix_context: suffix,
+        color: color.into(),
+        note,
+        created_at: now,
+        updated_at: now,
+    }))
 }
 
-#[utoipa::path(
-    patch,
-    path = "/api/v1/highlights/{id}",
-    params(("id" = String, Path, description = "Highlight ID")),
-    request_body = UpdateHighlightRequest,
-    responses((status = 200, body = HighlightDto)),
-    tag = "reader"
-)]
 pub async fn update_highlight(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
-    let existing = highlights::Entity::find_by_id(&id)
-        .filter(highlights::Column::UserId.eq(&user.id))
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("划线记录不存在".to_string()))?;
+    let mut item: HighlightDto = sqlx::query_as(&format!(
+        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE id = ? AND user_id = ?"
+    ))
+    .bind(&id)
+    .bind(&user.id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("划线记录不存在".into()))?;
 
-    let mut active: highlights::ActiveModel = existing.into();
-    if let Some(color) = req.color {
-        let valid = validate_color(&color)?;
-        active.color = Set(valid.to_string());
-    }
-    if let Some(note) = req.note {
-        active.note = Set(note.trim().to_string());
-    }
-    if let Some(title) = req.chapter_title {
-        active.chapter_title = Set(title.trim().to_string());
-    }
-    active.updated_at = Set(Utc::now());
-    let updated = active.update(&state.db).await?;
+    if let Some(color) = req.color { item.color = validate_color(&color)?.to_string(); }
+    if let Some(note) = req.note { item.note = note.trim().to_string(); }
+    if let Some(title) = req.chapter_title { item.chapter_title = title.trim().to_string(); }
+    item.updated_at = Utc::now();
 
-    Ok(Json(HighlightDto::from(updated)))
+    sqlx::query("UPDATE highlights SET color = ?, note = ?, chapter_title = ?, updated_at = ? WHERE id = ?")
+        .bind(&item.color)
+        .bind(&item.note)
+        .bind(&item.chapter_title)
+        .bind(item.updated_at)
+        .bind(&item.id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(Json(item))
 }
 
-#[utoipa::path(
-    delete,
-    path = "/api/v1/highlights/{id}",
-    params(("id" = String, Path, description = "Highlight ID")),
-    responses((status = 200, body = OkResponse)),
-    tag = "reader"
-)]
 pub async fn delete_highlight(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<OkResponse>> {
-    let existing = highlights::Entity::find_by_id(&id)
-        .filter(highlights::Column::UserId.eq(&user.id))
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("划线记录不存在".to_string()))?;
-
-    highlights::Entity::delete_by_id(existing.id)
-        .exec(&state.db)
+    let res = sqlx::query("DELETE FROM highlights WHERE id = ? AND user_id = ?")
+        .bind(&id)
+        .bind(&user.id)
+        .execute(&state.db)
         .await?;
-
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("划线记录不存在".into()));
+    }
     Ok(Json(OkResponse { ok: true }))
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/v1/books/{id}/highlights/export.md",
-    params(("id" = String, Path, description = "Book ID")),
-    responses((status = 200, description = "Obsidian-compatible Markdown file", body = String, content_type = "text/markdown")),
-    tag = "reader"
-)]
 pub async fn export_highlights_md(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
 ) -> AppResult<Response> {
-    let book = books::Entity::find_by_id(&book_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))?;
+    let book = load_book(&state.db, &book_id).await?;
+    let dtos: Vec<HighlightDto> = sqlx::query_as(&format!(
+        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC"
+    ))
+    .bind(&user.id)
+    .bind(&book_id)
+    .fetch_all(&state.db)
+    .await?;
 
-    let rows = highlights::Entity::find()
-        .filter(highlights::Column::UserId.eq(&user.id))
-        .filter(highlights::Column::BookId.eq(&book_id))
-        .order_by_asc(highlights::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
-
-    let dtos: Vec<HighlightDto> = rows.into_iter().map(HighlightDto::from).collect();
-    let toc: Vec<TocItem> = serde_json::from_value(book.toc_json).unwrap_or_default();
-    let meta = BookExportMeta {
-        title: book.title.clone(),
-        authors: book.authors.clone(),
-        language: book.language.clone(),
-    };
-
+    let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
+    let meta = BookExportMeta { title: book.title.clone(), authors: book.authors, language: book.language };
     let markdown = export_highlights_markdown(&meta, &toc, &dtos, Utc::now());
 
     let ascii_name = format!("{}-highlights.md", sanitize_ascii_filename(&book.title));
-    let utf8_name = utf8_percent_encode(
-        &format!("{}-highlights.md", book.title.trim().replace('/', "_")),
-        NON_ALPHANUMERIC,
-    )
-    .to_string();
+    let utf8_name = utf8_percent_encode(&format!("{}-highlights.md", book.title.trim().replace('/', "_")), NON_ALPHANUMERIC).to_string();
 
-    let resp = Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/markdown; charset=utf-8")
-        .header(
-            CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"),
-        )
+        .header(CONTENT_DISPOSITION, format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"))
         .body(Body::from(markdown))
-        .map_err(|e| AppError::internal(e.to_string()))?;
-
-    Ok(resp)
+        .map_err(|e| AppError::internal(e.to_string()))
 }
 
 #[cfg(test)]
@@ -546,64 +387,35 @@ mod tests {
     #[test]
     fn obsidian_markdown_export_groups_by_toc_order_and_formats_frontmatter() {
         let meta = BookExportMeta {
-            title: "The \"Glass\" Meridian".to_string(),
-            authors: "Clara Vance".to_string(),
-            language: "en".to_string(),
+            title: "The \"Glass\" Meridian".into(),
+            authors: "Clara Vance".into(),
+            language: "en".into(),
         };
         let toc = vec![
-            TocItem {
-                title: "Chapter 1: Opening".to_string(),
-                href: "text/ch01.xhtml".to_string(),
-                children: vec![],
-            },
-            TocItem {
-                title: "Chapter 2: The Ridge".to_string(),
-                href: "text/ch02.xhtml".to_string(),
-                children: vec![],
-            },
+            TocItem { title: "Chapter 1: Opening".into(), href: "text/ch01.xhtml".into(), children: vec![] },
+            TocItem { title: "Chapter 2: The Ridge".into(), href: "text/ch02.xhtml".into(), children: vec![] },
         ];
         let ts = Utc.with_ymd_and_hms(2026, 12, 14, 2, 30, 0).unwrap();
-
-        // Intentionally insert Chapter 2 before Chapter 1 to verify TOC ordering
         let items = vec![
             HighlightDto {
-                id: "h2".to_string(),
-                book_id: "b1".to_string(),
-                spine_href: "text/ch02.xhtml".to_string(),
-                chapter_title: String::new(), // falls back to TOC title
-                cfi: "epubcfi(/6/6!/4/2)".to_string(),
-                block_index: Some(0),
-                quoted_text: "The ridge stood silent under pale stars.".to_string(),
-                prefix_context: String::new(),
-                suffix_context: String::new(),
-                color: "blue".to_string(),
-                note: String::new(),
-                created_at: ts,
-                updated_at: ts,
+                id: "h2".into(), book_id: "b1".into(), spine_href: "text/ch02.xhtml".into(),
+                chapter_title: String::new(), cfi: "epubcfi(/6/6!/4/2)".into(), block_index: Some(0),
+                quoted_text: "The ridge stood silent under pale stars.".into(),
+                prefix_context: String::new(), suffix_context: String::new(), color: "blue".into(),
+                note: String::new(), created_at: ts, updated_at: ts,
             },
             HighlightDto {
-                id: "h1".to_string(),
-                book_id: "b1".to_string(),
-                spine_href: "text/ch01.xhtml".to_string(),
-                chapter_title: "Chapter 1: Opening".to_string(),
-                cfi: "epubcfi(/6/4!/4/2)".to_string(),
-                block_index: Some(1),
-                quoted_text: "Before dawn broke over Solis Basin,\nthe wind carried salt.".to_string(),
-                prefix_context: String::new(),
-                suffix_context: String::new(),
-                color: "yellow".to_string(),
-                note: "开篇意象极佳".to_string(),
-                created_at: ts,
-                updated_at: ts,
+                id: "h1".into(), book_id: "b1".into(), spine_href: "text/ch01.xhtml".into(),
+                chapter_title: "Chapter 1: Opening".into(), cfi: "epubcfi(/6/4!/4/2)".into(), block_index: Some(1),
+                quoted_text: "Before dawn broke over Solis Basin,\nthe wind carried salt.".into(),
+                prefix_context: String::new(), suffix_context: String::new(), color: "yellow".into(),
+                note: "开篇意象极佳".into(), created_at: ts, updated_at: ts,
             },
         ];
 
         let md = export_highlights_markdown(&meta, &toc, &items, ts);
-
         assert!(md.starts_with("---\ntitle: \"The \\\"Glass\\\" Meridian\"\nauthor: \"Clara Vance\"\nlanguage: \"en\"\nexported_at: \"2026-12-14T02:30:00Z\"\nhighlights_count: 2\ntags:\n  - lecto\n  - reading-notes\n---\n"));
-        let ch1_pos = md.find("## Chapter 1: Opening").expect("ch1 header");
-        let ch2_pos = md.find("## Chapter 2: The Ridge").expect("ch2 header");
-        assert!(ch1_pos < ch2_pos, "chapters should follow TOC order");
+        assert!(md.find("## Chapter 1: Opening").unwrap() < md.find("## Chapter 2: The Ridge").unwrap());
         assert!(md.contains("> Before dawn broke over Solis Basin,\n> the wind carried salt."));
         assert!(md.contains("开篇意象极佳"));
         assert!(md.contains("*(yellow · 2026-12-14 02:30 UTC)*"));
