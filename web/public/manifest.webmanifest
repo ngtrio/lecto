@@ -1,0 +1,23 @@
+{
+  "name": "Lecto",
+  "short_name": "Lecto",
+  "description": "Lightweight self-hosted EPUB library and bilingual English-Chinese reader",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF8F4",
+  "theme_color": "#B05A31",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
