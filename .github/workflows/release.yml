@@ -22,44 +22,24 @@ jobs:
     name: Verify CI
     uses: ./.github/workflows/ci.yml
 
-  release-please:
-    name: Release Please
-    needs: verify
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-      major: ${{ steps.release.outputs.major }}
-      minor: ${{ steps.release.outputs.minor }}
-    steps:
-      # Note: PRs opened with GITHUB_TOKEN do not auto-trigger pull_request workflows.
-      # If you require CI checks on Release PRs via branch protection, either close & reopen
-      # the Release PR or configure a fine-grained PAT / GitHub App token here.
-      - name: Run release-please
-        id: release
-        uses: googleapis/release-please-action@v5
-        with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-
   resolve-meta:
-    name: Resolve Image Metadata
-    needs: [verify, release-please]
-    if: always() && needs.verify.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped')
+    name: Resolve & Validate Release Metadata
+    needs: verify
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.meta.outputs.image }}
       version: ${{ steps.meta.outputs.version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       tags: ${{ steps.meta.outputs.tags }}
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
       created: ${{ steps.meta.outputs.created }}
     steps:
-      - name: Compute image tags and OCI version
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate manifests and compute image tags
         id: meta
         env:
           REPO: ${{ github.repository }}
@@ -67,10 +47,6 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           SHA: ${{ github.sha }}
-          RP_CREATED: ${{ needs.release-please.outputs.release_created }}
-          RP_VERSION: ${{ needs.release-please.outputs.version }}
-          RP_MAJOR: ${{ needs.release-please.outputs.major }}
-          RP_MINOR: ${{ needs.release-please.outputs.minor }}
         run: |
           set -euo pipefail
           IMAGE_LOWER="${REGISTRY}/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
@@ -78,46 +54,55 @@ jobs:
           CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           IS_RELEASE="false"
-          VERSION=""
-          MAJOR=""
-          MINOR=""
-
-          if [ "$RP_CREATED" = "true" ] && [ -n "$RP_VERSION" ]; then
-            IS_RELEASE="true"
-            VERSION="$RP_VERSION"
-            MAJOR="$RP_MAJOR"
-            MINOR="$RP_MINOR"
-          elif [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
-            IS_RELEASE="true"
-            VERSION="${REF_NAME#v}"
-            MAJOR="${VERSION%%.*}"
-            rest="${VERSION#*.}"
-            MINOR="${rest%%.*}"
-          else
-            VERSION="edge-${SHORT_SHA}"
-          fi
-
+          IS_PRERELEASE="false"
+          TAG_NAME=""
+          VERSION="edge-${SHORT_SHA}"
           TAGS=()
-          if [ "$REF" = "refs/heads/main" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAGS+=("${IMAGE_LOWER}:edge")
-            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}")
-          fi
-
           PRIMARY_TAG="${IMAGE_LOWER}:edge"
-          if [ "$IS_RELEASE" = "true" ]; then
+
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            IS_RELEASE="true"
+            TAG_NAME="$REF_NAME"
+            VERSION="${REF_NAME#v}"
+
+            # Enforce version consistency across Git tag, Cargo.toml, Cargo.lock, and web/package.json
+            python3 - "$VERSION" <<'PY'
+          import json, pathlib, sys, tomllib
+          expected = sys.argv[1]
+          cargo_ver = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          web_ver = json.loads(pathlib.Path("web/package.json").read_text())["version"]
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          lock_vers = [p["version"] for p in lock["package"] if p["name"] == "lecto-backend"]
+          assert cargo_ver == expected, f"Cargo.toml version ({cargo_ver}) != tag ({expected})"
+          assert web_ver == expected, f"web/package.json version ({web_ver}) != tag ({expected})"
+          assert lock_vers == [expected], f"Cargo.lock lecto-backend version ({lock_vers}) != tag ({expected})"
+          print(f"Verified version sync across tag/Cargo.toml/Cargo.lock/web/package.json: {expected}")
+          PY
+
             TAGS+=("${IMAGE_LOWER}:${VERSION}")
             PRIMARY_TAG="${IMAGE_LOWER}:${VERSION}"
-            # Only move :X.Y and :latest for stable semver releases (no prerelease suffix)
+
             if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              MAJOR="${VERSION%%.*}"
+              rest="${VERSION#*.}"
+              MINOR="${rest%%.*}"
               TAGS+=("${IMAGE_LOWER}:${MAJOR}.${MINOR}")
               TAGS+=("${IMAGE_LOWER}:latest")
               PRIMARY_TAG="${IMAGE_LOWER}:latest"
+            else
+              IS_PRERELEASE="true"
             fi
+          else
+            TAGS+=("${IMAGE_LOWER}:edge")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}")
           fi
 
           {
             echo "image=${IMAGE_LOWER}"
             echo "version=${VERSION}"
+            echo "tag_name=${TAG_NAME}"
+            echo "is_release=${IS_RELEASE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
             echo "primary_tag=${PRIMARY_TAG}"
             echo "created=${CREATED}"
             echo "tags<<EOF"
@@ -260,6 +245,43 @@ jobs:
           subject-name: ${{ needs.resolve-meta.outputs.image }}
           subject-digest: ${{ steps.merge.outputs.digest }}
           push-to-registry: true
+
+  github-release:
+    name: Create GitHub Release
+    needs: [resolve-meta, merge-manifest]
+    if: needs.resolve-meta.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-meta.outputs.tag_name }}
+          VERSION: ${{ needs.resolve-meta.outputs.version }}
+          IMAGE: ${{ needs.resolve-meta.outputs.image }}
+          DIGEST: ${{ needs.merge-manifest.outputs.digest }}
+          IS_PRERELEASE: ${{ needs.resolve-meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          FOOTER=$'\n\n### Docker Image\n\n```bash\ndocker pull '"${IMAGE}:${VERSION}"$'\n```\n\nMulti-arch (`linux/amd64`, `linux/arm64`) · Digest: `'"${DIGEST}"$'`'
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping creation."
+          else
+            GENERATED=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f "tag_name=${TAG}" --jq .body)
+            BODY="${GENERATED}${FOOTER}"
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "$BODY" \
+              "${EXTRA_ARGS[@]}"
+          fi
 
   scan-image:
     name: Vulnerability Scan (Trivy)
