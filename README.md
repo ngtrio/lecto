@@ -14,16 +14,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
-Lecto compiles its React frontend into a single Rust binary backed by SQLite (WAL) — no Calibre dependency, low memory footprint (<100 MB idle), and single-directory persistence.
+Named after the Latin verb *lēctō* — "to read attentively, to read again" (from *legō*, meaning both *to gather* and *to read*) — Lecto brings your personal EPUB collection and English–Chinese close reading into one quiet, lightweight self-hosted space. No Calibre required, low memory footprint (<100 MB idle), and all state stays in a single data directory.
 
 ## Features
 
-- **Single-container & multi-user**: First-run admin setup, invite-only accounts, centralized library management (`/admin`), and isolated shelves, progress, and highlights per user.
-- **Read-only EPUB storage**: SHA-256 deduplication without modifying original files, automatic OPF metadata/TOC/cover extraction, and language/token preflight checks.
-- **Responsive DOM reader**: Fast chapter-by-chapter streaming reader for desktop and mobile with single-column and side-by-side bilingual layouts, 4 reading themes, footnotes, image lightbox, and cross-device progress sync.
-- **Bilingual translation workflow**: Instant switching across original, bilingual, and translated views; shared translation cache across all users; per-book glossary extraction and editing; background translation workbench with pause/resume and retry.
-- **Highlights, AI lookup & Obsidian export**: 5 highlight colors, contextual AI word/sentence lookup, and one-click Markdown export with YAML frontmatter.
-- **OpenAI-compatible providers**: Works with OpenAI, DeepSeek, Qwen, Gemini, Ollama, and any `/v1/chat/completions` API. API keys are encrypted at rest with AES-256-GCM.
+- **Single-container & multi-user**: First-run admin setup, invite-only accounts, centralized library management (`/admin`), and personal shelves, progress, and highlights for each reader.
+- **Non-destructive EPUB library**: Automatic deduplication without modifying original files, automatic metadata, table of contents, and cover extraction, plus language and token estimates before translating.
+- **Distraction-free reader**: Fast, responsive reading on desktop and mobile with single-column and side-by-side bilingual layouts, 4 reading themes, inline footnotes, image lightbox, and cross-device progress sync.
+- **Bilingual translation workflow**: Instant switching between original, bilingual, and translated views; shared translations across all users; per-book glossary managed by admins; background chapter translation with pause, resume, and retry.
+- **Highlights, AI lookup & Obsidian export**: 5 highlight colors, contextual word and sentence lookup, and one-click Markdown export with YAML frontmatter.
+- **Bring your own AI**: Works with OpenAI, DeepSeek, Qwen, Gemini, Ollama, and any OpenAI-compatible provider, with API keys encrypted at rest.
 
 ## Quick Start
 
@@ -51,10 +51,10 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LECTO_DATA_DIR` | `./data` (`/data` in Docker) | Persistent data directory for SQLite DB, keys, EPUBs, and covers |
+| `LECTO_DATA_DIR` | `./data` (`/data` in Docker) | Persistent data directory for database, keys, EPUBs, and covers |
 | `LECTO_PORT` | `8765` | HTTP listen port |
-| `LECTO_DATABASE_URL` | `sqlite://<LECTO_DATA_DIR>/lecto.db?mode=rwc` | Custom SQLite connection URL |
-| `LECTO_SECRET_KEY` | Auto-generated in `<LECTO_DATA_DIR>/.secret_key` | Master key for session signing and AES-256-GCM API key encryption |
+| `LECTO_DATABASE_URL` | `sqlite://<LECTO_DATA_DIR>/lecto.db?mode=rwc` | Custom database connection URL |
+| `LECTO_SECRET_KEY` | Auto-generated in `<LECTO_DATA_DIR>/.secret_key` | Master key for session signing and encrypted API keys |
 | `LECTO_COOKIE_SECURE` | `false` | Set to `true` or `1` when serving over HTTPS |
 | `RUST_LOG` | `lecto_backend=info,tower_http=info` | Rust `tracing` log filter |
 
@@ -62,7 +62,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ## Upgrading
 
-Use the included upgrade script to pull the latest image, back up SQLite safely, restart the container, and verify its healthcheck:
+Use the included upgrade script to pull the latest image, back up your database safely, restart the container, and verify its healthcheck:
 
 ```bash
 ./scripts/upgrade.sh /path/to/your/lecto
