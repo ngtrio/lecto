@@ -47,6 +47,7 @@ time = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"
 scraper = "0.22"
+lightningcss = { version = "=1.0.0-alpha.72", features = ["visitor"] }
 whatlang = "0.16"
 percent-encoding = "2"
 

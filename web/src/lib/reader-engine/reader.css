@@ -1,6 +1,10 @@
 /* Static reader typography. Theme/font tokens (`--r-*`) are inherited from the reader page;
- * typographic vars (`--r-font-size`, `--r-lh`, `--r-max-w`, `--r-tr-*`) are set by the engine root. */
+ * typographic vars (`--r-font-size`, `--r-lh`, `--r-max-w`, `--r-tr-*`) are set by the engine root.
+ * Cascade layers guarantee: Tailwind base < Lecto base < EPUB publisher CSS < Lecto bilingual/user rules. */
 
+@layer base, lecto-base, epub-publisher, lecto-user;
+
+@layer lecto-user {
 .lecto-reader-root {
   position: relative;
   width: 100%;
@@ -62,6 +66,13 @@
 
 .lecto-reader-article ::selection {
   background: var(--r-accent-soft);
+}
+}
+
+@layer lecto-base {
+/* Default theme-aware border color for sanitized publisher borders (which strip hardcoded colors) */
+.lecto-reader-article * {
+  border-color: var(--r-hairline-strong);
 }
 
 /* Literary Editorial Typography */
@@ -237,6 +248,19 @@
   overflow: hidden;
 }
 
+.lecto-reader-article math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", math;
+  font-size: 1.04em;
+}
+.lecto-reader-article math[display="block"] {
+  display: block;
+  margin: 1.1em auto;
+  overflow-x: auto;
+  text-align: center;
+}
+}
+
+@layer lecto-user {
 /* ============================================================================
  * Bilingual Pairing, Optical Spotlight Focus & Mist Veil
  * ============================================================================ */
@@ -248,6 +272,11 @@
   padding: 9px 14px;
   margin: 0 -14px 0.85em;
   transition: opacity 220ms ease, background-color 200ms ease;
+}
+.lecto-orig {
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .lecto-orig > :last-child {
   margin-bottom: 0;
@@ -295,8 +324,15 @@
   font-family: var(--r-font-tr);
   font-weight: 400;
   font-style: normal;
+  font-variant: normal;
+  text-transform: none;
+  text-decoration: none;
+  white-space: normal;
   text-indent: 0;
   text-align: start;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
 /* Mode: dual (clean interlinear) */
@@ -458,6 +494,7 @@
 .lecto-inline-note-text {
   white-space: pre-wrap;
   word-break: break-word;
+}
 }
 
 /* CSS Custom Highlight API (vars mirrored onto :root by the engine) */
