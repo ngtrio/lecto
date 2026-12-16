@@ -1,92 +1,49 @@
 import { create } from 'zustand';
-import type { AdapterLocator, BilingualMode, HighlightColor, ViewportRect } from '@/lib/foliate-adapter';
+import type { BilingualMode, HighlightColor, ReaderLocator, TextSelectionEvent } from '@/lib/reader-engine';
 
-export type ReaderDrawerTab = 'toc' | 'highlights' | 'glossary' | 'appearance';
-export type SelectionPanel = null | 'note' | 'ai' | 'glossary';
+export type ReaderDrawerTab = 'toc' | 'highlights' | 'glossary' | 'console';
 
+/** Present only while the active chapter's translation cache is incomplete. */
 export interface ChapterCacheStatus {
   spineHref: string;
-  state: 'loading' | 'ready' | 'partial' | 'uncached';
   cachedCount: number;
   totalCount: number;
-  dismissed?: boolean;
+  dismissed: boolean;
 }
 
-export interface ReaderSelectionState {
-  spineHref: string;
-  chapterTitle: string;
-  cfi: string;
-  blockIndex: number | null;
-  quotedText: string;
-  prefixContext: string;
-  suffixContext: string;
-  sentenceContext: string;
-  rect: ViewportRect;
+export interface ReaderSelectionState extends TextSelectionEvent {
   highlightId: string | null;
   color: HighlightColor;
-  panel: SelectionPanel;
   initialNote: string;
-  aiText: string;
-  aiKind: string;
-  aiStreaming: boolean;
-  aiError: string | null;
-  aiNoKey: boolean;
+  openNote?: boolean;
 }
 
-export interface JumpUndoSnapshot {
-  cfi: string;
-  spineHref: string;
-  chapterTitle: string;
-  totalProgression: number;
-}
-
-interface ReaderStoreData {
-  immersive: boolean;
+interface ReaderStoreState {
   bilingualMode: BilingualMode;
   activeDrawer: ReaderDrawerTab | null;
   glossaryDirty: boolean;
-  previousJumpLocator: JumpUndoSnapshot | null;
+  previousJumpLocator: ReaderLocator | null;
   chapterCacheStatus: ChapterCacheStatus | null;
   selection: ReaderSelectionState | null;
-  currentLocator: AdapterLocator | null;
-  cachedSpineHrefs: string[];
-  showImmersiveFooter: boolean;
-}
-
-interface ReaderStoreState extends ReaderStoreData {
-  resetForBook: (initialMode?: BilingualMode, cachedHrefs?: string[]) => void;
+  currentLocator: ReaderLocator | null;
+  resetForBook: (initialMode: BilingualMode) => void;
   toggleDrawer: (drawer: ReaderDrawerTab) => void;
   patchSelection: (patch: Partial<ReaderSelectionState>) => void;
-  appendSelectionAiDelta: (delta: string) => void;
-  markSpineHrefCached: (href: string) => void;
 }
 
-const INITIAL: ReaderStoreData = {
-  immersive: false,
-  bilingualMode: 'original',
-  activeDrawer: null,
+const INITIAL = {
+  bilingualMode: 'dual' as BilingualMode,
+  activeDrawer: null as ReaderDrawerTab | null,
   glossaryDirty: false,
-  previousJumpLocator: null,
-  chapterCacheStatus: null,
-  selection: null,
-  currentLocator: null,
-  cachedSpineHrefs: [],
-  showImmersiveFooter: true,
+  previousJumpLocator: null as ReaderLocator | null,
+  chapterCacheStatus: null as ChapterCacheStatus | null,
+  selection: null as ReaderSelectionState | null,
+  currentLocator: null as ReaderLocator | null,
 };
 
 export const useReaderStore = create<ReaderStoreState>((set) => ({
   ...INITIAL,
-  resetForBook: (initialMode = 'original', cachedHrefs = []) =>
-    set({ ...INITIAL, bilingualMode: initialMode, cachedSpineHrefs: cachedHrefs }),
-  toggleDrawer: (drawer) =>
-    set((s) => ({
-      activeDrawer: s.activeDrawer === drawer ? null : drawer,
-      immersive: s.activeDrawer === drawer ? s.immersive : false,
-    })),
-  patchSelection: (patch) =>
-    set((s) => (s.selection ? { selection: { ...s.selection, ...patch } } : s)),
-  appendSelectionAiDelta: (delta) =>
-    set((s) => (s.selection ? { selection: { ...s.selection, aiText: s.selection.aiText + delta } } : s)),
-  markSpineHrefCached: (href) =>
-    set((s) => (s.cachedSpineHrefs.includes(href) ? s : { cachedSpineHrefs: [...s.cachedSpineHrefs, href] })),
+  resetForBook: (bilingualMode) => set({ ...INITIAL, bilingualMode }),
+  toggleDrawer: (drawer) => set((s) => ({ activeDrawer: s.activeDrawer === drawer ? null : drawer })),
+  patchSelection: (patch) => set((s) => (s.selection ? { selection: { ...s.selection, ...patch } } : s)),
 }));

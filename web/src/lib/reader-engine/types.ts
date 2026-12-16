@@ -1,13 +1,11 @@
-import type { HighlightColor, TocItem, TranslatedBlockDto } from '@/lib/api/client';
+import type { HighlightColor, TocItem } from '@/lib/api/client';
 
 export type { HighlightColor, TocItem };
-export type TranslatedBlockInput = TranslatedBlockDto;
-export type AdapterTocItem = TocItem;
 
 export type BilingualMode = 'original' | 'dual' | 'translated';
 export type ReaderTheme = 'paper' | 'sepia' | 'sage' | 'night';
 export type ReaderFont = 'serif' | 'sans' | 'kai';
-export type ReaderLayout = 'single' | 'two-col' | 'scroll';
+export type ReaderLayout = 'scroll' | 'parallel';
 export type ReaderMargin = 'narrow' | 'medium' | 'wide';
 
 export interface TypographyPrefs {
@@ -17,41 +15,23 @@ export interface TypographyPrefs {
   lineHeight: number;
   layout: ReaderLayout;
   margin: ReaderMargin;
-  bilingualFontScale?: number;
-  bilingualOpacity?: number;
+  bilingualFontScale: number;
+  bilingualOpacity: number;
 }
 
-export interface ExtractedBlock {
-  blockIndex: number;
-  sourceHash: string;
-  text: string;
-  element: Element;
-}
-
-export interface PlainTranslatableBlock {
-  block_index: number;
-  source_hash: string;
-  text: string;
-}
-
-export interface AdapterLocator {
-  cfi: string;
+export interface ReaderLocator {
+  anchor: string;
   spineHref: string;
   chapterTitle: string;
   sectionIndex: number;
   sectionCount: number;
   progression: number;
   totalProgression: number;
-  chapterPage: number | null;
-  chapterPages: number | null;
   printPage: string | null;
   printPageTotal: string | null;
-  chapterReadCount: number;
   chapterTotalCount: number;
   chapterCountUnit: '词' | '字';
   chapterMinutesLeft: number | null;
-  locationCurrent: number | null;
-  locationTotal: number | null;
 }
 
 export interface ChapterLoadMeta {
@@ -59,15 +39,16 @@ export interface ChapterLoadMeta {
   blockCount: number;
 }
 
-export interface AdapterHighlight {
+export interface ReaderHighlight {
   id: string;
   spine_href: string;
-  cfi: string;
+  anchor: string;
   block_index?: number | null;
   quoted_text: string;
   prefix_context: string;
   suffix_context: string;
-  color: string;
+  color: HighlightColor;
+  note?: string;
 }
 
 export interface ViewportRect {
@@ -82,7 +63,7 @@ export interface ViewportRect {
 export interface TextSelectionEvent {
   spineHref: string;
   chapterTitle: string;
-  cfi: string;
+  anchor: string;
   blockIndex: number | null;
   quotedText: string;
   prefixContext: string;
@@ -96,11 +77,42 @@ export interface HighlightClickEvent {
   rect: ViewportRect;
 }
 
-export interface AdapterCallbacks {
-  onRelocate?: (locator: AdapterLocator) => void;
-  onChapterLoad?: (spineHref: string, meta: ChapterLoadMeta) => void;
-  onTextSelect?: (selection: TextSelectionEvent | null) => void;
+export interface FootnoteClickEvent {
+  id: string;
+  html: string;
+  rect: ViewportRect;
+}
+
+export interface ImageClickEvent {
+  src: string;
+  alt: string;
+}
+
+export interface ReaderCallbacks {
+  onRelocate?: (locator: ReaderLocator) => void;
+  onChapterLoad?: (meta: ChapterLoadMeta) => void;
+  onTextSelect?: (selection: TextSelectionEvent) => void;
   onHighlightClick?: (event: HighlightClickEvent) => void;
-  onTapZone?: (zone: 'left' | 'center' | 'right') => void;
-  onKeyDown?: (event: KeyboardEvent) => void;
+  onFootnoteClick?: (event: FootnoteClickEvent) => void;
+  onImageClick?: (event: ImageClickEvent) => void;
+  onInternalJump?: () => void;
+  /** Plain tap on the reading canvas (no link, image or highlight hit). */
+  onTapZone?: () => void;
+}
+
+/** Mirrors Rust `normalize_rel_href` so `spine_href` matches backend 100%. */
+export function normalizeRelHref(raw: string): string {
+  let decoded = (raw.split('#')[0] ?? raw).trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    /* keep raw */
+  }
+  const stack: string[] = [];
+  for (const seg of decoded.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') stack.pop();
+    else stack.push(seg);
+  }
+  return stack.join('/');
 }

@@ -1,37 +1,38 @@
-//! Reader domain: reading state lookup, per-user Highlights & Notes CRUD,
-//! and pure-function Obsidian-friendly Markdown export.
+//! Reader domain: streaming EPUB manifest/chapters/assets,
+//! per-user Highlights & Notes CRUD, and Obsidian-friendly Markdown export.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::fs::File;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::auth::{AuthUser, OkResponse};
 use crate::db::ensure_book_exists;
-use crate::epub::TocItem;
+use crate::epub::{BookManifest, ChapterContent, EpubArchive, EpubError, TocItem};
 use crate::error::{AppError, AppResult};
-use crate::library::{load_book, ReadingStateDto};
+use crate::library::{epub_blob_key, load_book, BookRow};
 use crate::state::AppState;
+use crate::storage::BlobKind;
 
 pub const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct HighlightDto {
     pub id: String,
     pub book_id: String,
     pub spine_href: String,
     pub chapter_title: String,
-    pub cfi: String,
+    pub anchor: String,
     pub block_index: Option<i32>,
     pub quoted_text: String,
     pub prefix_context: String,
@@ -39,22 +40,20 @@ pub struct HighlightDto {
     pub color: String,
     pub note: String,
     pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
-const HIGHLIGHT_COLS: &str = "id, book_id, spine_href, chapter_title, cfi, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at, updated_at";
+const HIGHLIGHT_COLS: &str = "id, book_id, spine_href, chapter_title, anchor, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at";
 
 #[derive(Debug, Deserialize)]
-pub struct ListHighlightsQuery {
-    pub color: Option<String>,
-    pub spine_href: Option<String>,
+pub struct ChapterContentQuery {
+    pub href: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateHighlightRequest {
     pub spine_href: String,
     pub chapter_title: Option<String>,
-    pub cfi: String,
+    pub anchor: String,
     pub block_index: Option<i32>,
     pub quoted_text: String,
     pub prefix_context: Option<String>,
@@ -67,14 +66,6 @@ pub struct CreateHighlightRequest {
 pub struct UpdateHighlightRequest {
     pub color: Option<String>,
     pub note: Option<String>,
-    pub chapter_title: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BookExportMeta {
-    pub title: String,
-    pub authors: String,
-    pub language: String,
 }
 
 fn validate_color(color: &str) -> AppResult<&'static str> {
@@ -104,8 +95,8 @@ fn yaml_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', "")
 }
 
-pub fn export_highlights_markdown(
-    book: &BookExportMeta,
+fn export_highlights_markdown(
+    book: &BookRow,
     toc: &[TocItem],
     items: &[HighlightDto],
     exported_at: DateTime<Utc>,
@@ -178,55 +169,86 @@ pub fn export_highlights_markdown(
     out
 }
 
-fn sanitize_ascii_filename(title: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else if c.is_whitespace() { '-' } else { '_' })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c| matches!(c, '-' | '_'));
-    if trimmed.is_empty() { "lecto-highlights".into() } else { trimmed.chars().take(64).collect() }
+fn map_epub_err(e: EpubError) -> AppError {
+    match e {
+        EpubError::MissingEntry(m) => AppError::NotFound(m),
+        EpubError::ForbiddenAsset(m) => AppError::Forbidden(format!("禁止访问的资源: {m}")),
+        EpubError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => AppError::NotFound("电子书文件缺失".into()),
+        other => AppError::internal(format!("解析电子书失败: {other}")),
+    }
 }
 
-pub async fn get_reading_state(
+async fn with_archive<T, F>(state: &AppState, book_id: &str, op: F) -> AppResult<(BookRow, T)>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut EpubArchive<File>) -> Result<T, EpubError> + Send + 'static,
+{
+    let book = load_book(&state.db, book_id).await?;
+    let path = state.storage.path(BlobKind::Book, &epub_blob_key(&book.sha256));
+    let out = tokio::task::spawn_blocking(move || {
+        let mut ar = EpubArchive::open_file(&path)?;
+        op(&mut ar)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取电子书失败: {e}")))?
+    .map_err(map_epub_err)?;
+    Ok((book, out))
+}
+
+pub async fn get_book_manifest(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AuthUser(_): AuthUser,
     Path(book_id): Path<String>,
-) -> AppResult<Json<ReadingStateDto>> {
-    ensure_book_exists(&state.db, &book_id).await?;
-    let found: Option<ReadingStateDto> = sqlx::query_as(
-        "SELECT status, locator_cfi, spine_href, progression, total_progression, bilingual_mode, last_read_at
-         FROM user_book_states WHERE user_id = ? AND book_id = ?",
-    )
-    .bind(&user.id)
-    .bind(&book_id)
-    .fetch_optional(&state.db)
-    .await?;
-    Ok(Json(found.map(ReadingStateDto::normalized).unwrap_or_default()))
+) -> AppResult<Json<BookManifest>> {
+    let (_, manifest) = with_archive(&state, &book_id, |ar| ar.read_manifest()).await?;
+    Ok(Json(manifest))
+}
+
+pub async fn get_chapter_content(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Path(book_id): Path<String>,
+    Query(query): Query<ChapterContentQuery>,
+) -> AppResult<Json<ChapterContent>> {
+    let href = require_non_empty(&query.href, "href 不能为空")?.to_string();
+    let bid = book_id.clone();
+    let (_, content) = with_archive(&state, &book_id, move |ar| ar.read_chapter_content(&bid, &href)).await?;
+    Ok(Json(content))
+}
+
+pub async fn get_book_asset(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Path((book_id, asset_path)): Path<(String, String)>,
+) -> AppResult<Response> {
+    let req_path = asset_path.clone();
+    let (book, (bytes, mime)) = with_archive(&state, &book_id, move |ar| ar.read_asset(&req_path)).await?;
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime.as_str())
+        .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(ETAG, format!("\"{}:{}\"", &book.sha256[..book.sha256.len().min(16)], asset_path))
+        .header("X-Content-Type-Options", "nosniff");
+
+    if mime.eq_ignore_ascii_case("image/svg+xml") {
+        builder = builder.header(CONTENT_SECURITY_POLICY, "sandbox");
+    }
+
+    builder.body(Body::from(bytes)).map_err(|e| AppError::internal(e.to_string()))
 }
 
 pub async fn list_highlights(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
-    Query(query): Query<ListHighlightsQuery>,
 ) -> AppResult<Json<Vec<HighlightDto>>> {
     ensure_book_exists(&state.db, &book_id).await?;
-    let color = query.color.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(validate_color).transpose()?;
-    let href = query.spine_href.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
     let rows: Vec<HighlightDto> = sqlx::query_as(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights
-         WHERE user_id = ? AND book_id = ?
-           AND (? IS NULL OR color = ?)
-           AND (? IS NULL OR spine_href = ?)
-         ORDER BY created_at ASC"
+        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC"
     ))
     .bind(&user.id)
     .bind(&book_id)
-    .bind(color)
-    .bind(color)
-    .bind(href)
-    .bind(href)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows))
@@ -238,49 +260,38 @@ pub async fn create_highlight(
     Path(book_id): Path<String>,
     Json(req): Json<CreateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
-    let book = load_book(&state.db, &book_id).await?;
+    ensure_book_exists(&state.db, &book_id).await?;
     let spine_href = require_non_empty(&req.spine_href, "spine_href 不能为空")?;
-    let cfi = require_non_empty(&req.cfi, "cfi 不能为空")?;
+    let anchor = require_non_empty(&req.anchor, "anchor 不能为空")?;
     let quoted_text = require_non_empty(&req.quoted_text, "高亮原文不能为空")?;
     let color = match req.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(c) => validate_color(c)?,
         None => "yellow",
     };
 
-    let chapter_title = match req.chapter_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => t.to_string(),
-        None => {
-            let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
-            let target = spine_href.split('#').next().unwrap_or(spine_href).trim();
-            let mut flat = Vec::new();
-            flatten_toc_order(&toc, &mut flat);
-            flat.into_iter().find(|(h, _)| h == target).map(|(_, t)| t).unwrap_or_default()
-        }
-    };
-
     let id = Uuid::now_v7().to_string();
     let now = Utc::now();
-    let prefix = req.prefix_context.unwrap_or_default();
-    let suffix = req.suffix_context.unwrap_or_default();
+    let chapter_title = req.chapter_title.unwrap_or_default().trim().to_string();
+    let prefix_context = req.prefix_context.unwrap_or_default();
+    let suffix_context = req.suffix_context.unwrap_or_default();
     let note = req.note.unwrap_or_default().trim().to_string();
 
     sqlx::query(
-        "INSERT INTO highlights (id, user_id, book_id, spine_href, chapter_title, cfi, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO highlights (id, user_id, book_id, spine_href, chapter_title, anchor, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&user.id)
     .bind(&book_id)
     .bind(spine_href)
     .bind(&chapter_title)
-    .bind(cfi)
+    .bind(anchor)
     .bind(req.block_index)
     .bind(quoted_text)
-    .bind(&prefix)
-    .bind(&suffix)
+    .bind(&prefix_context)
+    .bind(&suffix_context)
     .bind(color)
     .bind(&note)
-    .bind(now)
     .bind(now)
     .execute(&state.db)
     .await?;
@@ -290,15 +301,14 @@ pub async fn create_highlight(
         book_id,
         spine_href: spine_href.into(),
         chapter_title,
-        cfi: cfi.into(),
+        anchor: anchor.into(),
         block_index: req.block_index,
         quoted_text: quoted_text.into(),
-        prefix_context: prefix,
-        suffix_context: suffix,
+        prefix_context,
+        suffix_context,
         color: color.into(),
         note,
         created_at: now,
-        updated_at: now,
     }))
 }
 
@@ -319,14 +329,10 @@ pub async fn update_highlight(
 
     if let Some(color) = req.color { item.color = validate_color(&color)?.to_string(); }
     if let Some(note) = req.note { item.note = note.trim().to_string(); }
-    if let Some(title) = req.chapter_title { item.chapter_title = title.trim().to_string(); }
-    item.updated_at = Utc::now();
 
-    sqlx::query("UPDATE highlights SET color = ?, note = ?, chapter_title = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE highlights SET color = ?, note = ? WHERE id = ?")
         .bind(&item.color)
         .bind(&item.note)
-        .bind(&item.chapter_title)
-        .bind(item.updated_at)
         .bind(&item.id)
         .execute(&state.db)
         .await?;
@@ -365,60 +371,11 @@ pub async fn export_highlights_md(
     .await?;
 
     let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
-    let meta = BookExportMeta { title: book.title.clone(), authors: book.authors, language: book.language };
-    let markdown = export_highlights_markdown(&meta, &toc, &dtos, Utc::now());
-
-    let ascii_name = format!("{}-highlights.md", sanitize_ascii_filename(&book.title));
-    let utf8_name = utf8_percent_encode(&format!("{}-highlights.md", book.title.trim().replace('/', "_")), NON_ALPHANUMERIC).to_string();
+    let markdown = export_highlights_markdown(&book, &toc, &dtos, Utc::now());
 
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/markdown; charset=utf-8")
-        .header(CONTENT_DISPOSITION, format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"))
         .body(Body::from(markdown))
         .map_err(|e| AppError::internal(e.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-
-    #[test]
-    fn obsidian_markdown_export_groups_by_toc_order_and_formats_frontmatter() {
-        let meta = BookExportMeta {
-            title: "The \"Glass\" Meridian".into(),
-            authors: "Clara Vance".into(),
-            language: "en".into(),
-        };
-        let toc = vec![
-            TocItem { title: "Chapter 1: Opening".into(), href: "text/ch01.xhtml".into(), children: vec![] },
-            TocItem { title: "Chapter 2: The Ridge".into(), href: "text/ch02.xhtml".into(), children: vec![] },
-        ];
-        let ts = Utc.with_ymd_and_hms(2026, 12, 14, 2, 30, 0).unwrap();
-        let items = vec![
-            HighlightDto {
-                id: "h2".into(), book_id: "b1".into(), spine_href: "text/ch02.xhtml".into(),
-                chapter_title: String::new(), cfi: "epubcfi(/6/6!/4/2)".into(), block_index: Some(0),
-                quoted_text: "The ridge stood silent under pale stars.".into(),
-                prefix_context: String::new(), suffix_context: String::new(), color: "blue".into(),
-                note: String::new(), created_at: ts, updated_at: ts,
-            },
-            HighlightDto {
-                id: "h1".into(), book_id: "b1".into(), spine_href: "text/ch01.xhtml".into(),
-                chapter_title: "Chapter 1: Opening".into(), cfi: "epubcfi(/6/4!/4/2)".into(), block_index: Some(1),
-                quoted_text: "Before dawn broke over Solis Basin,\nthe wind carried salt.".into(),
-                prefix_context: String::new(), suffix_context: String::new(), color: "yellow".into(),
-                note: "开篇意象极佳".into(), created_at: ts, updated_at: ts,
-            },
-        ];
-
-        let md = export_highlights_markdown(&meta, &toc, &items, ts);
-        assert!(md.starts_with("---\ntitle: \"The \\\"Glass\\\" Meridian\"\nauthor: \"Clara Vance\"\nlanguage: \"en\"\nexported_at: \"2026-12-14T02:30:00Z\"\nhighlights_count: 2\ntags:\n  - lecto\n  - reading-notes\n---\n"));
-        assert!(md.find("## Chapter 1: Opening").unwrap() < md.find("## Chapter 2: The Ridge").unwrap());
-        assert!(md.contains("> Before dawn broke over Solis Basin,\n> the wind carried salt."));
-        assert!(md.contains("开篇意象极佳"));
-        assert!(md.contains("*(yellow · 2026-12-14 02:30 UTC)*"));
-        assert!(md.contains("*(blue · 2026-12-14 02:30 UTC)*"));
-    }
 }

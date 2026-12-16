@@ -1,8 +1,12 @@
 //! Pure read-only EPUB inspection, deterministic HTML5 TranslatableBlock extraction,
-//! and zero-cost translation preflight (whatlang language detection + epub:type skip analysis).
+//! sanitized chapter streaming, and zero-cost translation preflight.
+
+pub mod render;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek};
+use std::path::Path;
 
 use percent_encoding::percent_decode_str;
 use scraper::{ElementRef, Html, Node, Selector};
@@ -10,12 +14,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+pub use render::{is_safe_asset_mime, BookManifest, ChapterContent, ManifestSpineItem};
+
 #[derive(Debug, thiserror::Error)]
 pub enum EpubError {
     #[error("无效的 EPUB 压缩包: {0}")]
     InvalidZip(#[from] zip::result::ZipError),
     #[error("缺少必要 EPUB 文件: {0}")]
     MissingEntry(String),
+    #[error("禁止访问的 EPUB 资源: {0}")]
+    ForbiddenAsset(String),
     #[error("EPUB XML 解析失败: {0}")]
     InvalidXml(String),
     #[error("读取 EPUB 内容失败: {0}")]
@@ -28,7 +36,6 @@ pub type EpubResult<T> = Result<T, EpubError>;
 pub struct TocItem {
     pub title: String,
     pub href: String,
-    #[serde(default)]
     pub children: Vec<TocItem>,
 }
 
@@ -47,7 +54,6 @@ pub struct CoverImage {
 
 #[derive(Debug, Clone)]
 pub struct InspectedEpub {
-    pub sha256: String,
     pub title: String,
     pub authors: String,
     pub language: String,
@@ -66,30 +72,21 @@ pub struct TranslatableBlock {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PreflightChapter {
     pub spine_href: String,
     pub title: String,
-    pub block_count: usize,
-    pub char_count: usize,
     pub auto_skip: bool,
     pub skip_reason: Option<String>,
-    #[serde(skip)]
     pub block_hashes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TranslationPreflight {
     pub detected_language: String,
     pub detected_language_label: String,
-    pub target_lang: String,
     pub same_language: bool,
-    pub total_chapters: usize,
-    pub translatable_chapters: usize,
-    pub skipped_chapters: usize,
-    pub total_blocks: usize,
-    pub estimated_tokens_min: usize,
-    pub estimated_tokens_max: usize,
+    pub estimated_tokens: usize,
     pub chapters: Vec<PreflightChapter>,
 }
 
@@ -101,22 +98,41 @@ pub fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// CJK ideographs, kana and hangul (punctuation excluded).
+pub fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
 pub fn normalize_rel_href(raw: &str) -> String {
     let base = raw.split('#').next().unwrap_or(raw).trim();
     normalize_path_segments(&percent_decode_str(base).decode_utf8_lossy())
 }
 
 /// Reusable read-only EPUB archive handle (parses container.xml + OPF once).
-pub struct EpubArchive<'a> {
-    bytes: &'a [u8],
-    zip: ZipArchive<Cursor<&'a [u8]>>,
+pub struct EpubArchive<R: Read + Seek> {
+    zip: ZipArchive<R>,
     opf_dir: String,
     opf_xml: String,
 }
 
-impl<'a> EpubArchive<'a> {
+impl<'a> EpubArchive<Cursor<&'a [u8]>> {
     pub fn open(bytes: &'a [u8]) -> EpubResult<Self> {
-        let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+        Self::from_reader(Cursor::new(bytes))
+    }
+}
+
+impl EpubArchive<File> {
+    pub fn open_file(path: &Path) -> EpubResult<Self> {
+        Self::from_reader(File::open(path)?)
+    }
+}
+
+impl<R: Read + Seek> EpubArchive<R> {
+    fn from_reader(reader: R) -> EpubResult<Self> {
+        let mut zip = ZipArchive::new(reader)?;
         let container_xml = read_zip_string(&mut zip, "META-INF/container.xml")?;
         let doc = roxmltree::Document::parse(&container_xml)
             .map_err(|e| EpubError::InvalidXml(format!("container.xml: {e}")))?;
@@ -128,13 +144,81 @@ impl<'a> EpubArchive<'a> {
             .ok_or_else(|| EpubError::MissingEntry("OPF rootfile in container.xml".into()))?;
         let opf_dir = dir_prefix(&opf_path);
         let opf_xml = read_zip_string(&mut zip, &opf_path)?;
-        Ok(Self { bytes, zip, opf_dir, opf_xml })
+        Ok(Self { zip, opf_dir, opf_xml })
+    }
+
+    fn read_entry(&mut self, opf_rel_href: &str) -> EpubResult<String> {
+        read_zip_string(&mut self.zip, &join_zip_path(&self.opf_dir, opf_rel_href))
     }
 
     pub fn read_chapter_blocks(&mut self, spine_href: &str) -> EpubResult<Vec<TranslatableBlock>> {
-        let path = join_zip_path(&self.opf_dir, &normalize_rel_href(spine_href));
-        let html = read_zip_string(&mut self.zip, &path)?;
-        Ok(extract_blocks_from_html(&html))
+        Ok(extract_blocks_from_html(&self.read_entry(&normalize_rel_href(spine_href))?))
+    }
+
+    pub fn read_manifest(&mut self) -> EpubResult<BookManifest> {
+        let inspected = self.inspect("", false)?;
+        let mut spine = Vec::with_capacity(inspected.spine.len());
+        let mut total_weight = 0u64;
+        for sp in inspected.spine {
+            let full_path = join_zip_path(&self.opf_dir, &sp.href);
+            let weight = self.zip.by_name(&full_path).map(|e| e.size().max(1)).unwrap_or(1);
+            total_weight += weight;
+            spine.push(ManifestSpineItem { href: sp.href, title: sp.title, weight });
+        }
+        let print_page_total = self
+            .find_manifest_item(|item| has_token(item.attribute("properties").unwrap_or(""), "nav"))
+            .and_then(|(nav_href, _)| self.read_entry(&nav_href).ok())
+            .and_then(|nav_html| render::parse_nav_print_page_total(&nav_html));
+        Ok(BookManifest { toc: inspected.toc, spine, total_weight, print_page_total })
+    }
+
+    pub fn read_chapter_content(&mut self, book_id: &str, raw_href: &str) -> EpubResult<ChapterContent> {
+        let target_href = normalize_rel_href(raw_href);
+        let spine = self.inspect("", false)?.spine;
+        let section_index = spine
+            .iter()
+            .position(|sp| sp.href == target_href)
+            .ok_or_else(|| EpubError::MissingEntry(format!("章节不存在: {target_href}")))?;
+        let raw_html = self.read_entry(&target_href)?;
+        Ok(ChapterContent {
+            section_index,
+            section_count: spine.len(),
+            title: spine[section_index].title.clone(),
+            prev_href: section_index.checked_sub(1).map(|i| spine[i].href.clone()),
+            next_href: spine.get(section_index + 1).map(|s| s.href.clone()),
+            body: render::sanitize_and_annotate_chapter(&raw_html, book_id, &target_href),
+            spine_href: target_href,
+        })
+    }
+
+    pub fn read_asset(&mut self, raw_asset_path: &str) -> EpubResult<(Vec<u8>, String)> {
+        let trimmed = raw_asset_path.trim().trim_start_matches('/');
+        let norm = normalize_rel_href(trimmed);
+        if norm.is_empty() || trimmed.contains(['\0', '\\']) || trimmed.split('/').any(|seg| seg == "..") {
+            return Err(EpubError::ForbiddenAsset(raw_asset_path.into()));
+        }
+
+        let mime = self
+            .find_manifest_item(|item| item.attribute("href").is_some_and(|h| normalize_rel_href(h) == norm))
+            .map(|(_, media_type)| media_type)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| mime_guess::from_path(&norm).first_or_octet_stream().essence_str().to_string());
+        if !is_safe_asset_mime(&mime) {
+            return Err(EpubError::ForbiddenAsset(format!("{norm} ({mime})")));
+        }
+        let bytes = read_zip_bytes(&mut self.zip, &join_zip_path(&self.opf_dir, &norm))?;
+        Ok((bytes, mime))
+    }
+
+    /// First OPF manifest `<item>` matching `pred`, as (normalized href, media-type).
+    fn find_manifest_item(&self, pred: impl Fn(roxmltree::Node<'_, '_>) -> bool) -> Option<(String, String)> {
+        let doc = roxmltree::Document::parse(&self.opf_xml).ok()?;
+        let item = doc
+            .descendants()
+            .find(|n| n.has_tag_name("manifest"))?
+            .children()
+            .find(|n| n.is_element() && n.has_tag_name("item") && pred(*n))?;
+        Some((normalize_rel_href(item.attribute("href")?), item.attribute("media-type").unwrap_or("").into()))
     }
 
     pub fn inspect(&mut self, fallback_filename: &str, read_cover: bool) -> EpubResult<InspectedEpub> {
@@ -184,19 +268,17 @@ impl<'a> EpubArchive<'a> {
         if let Some(mnode) = doc.descendants().find(|n| n.has_tag_name("manifest")) {
             for item in mnode.children().filter(|n| n.is_element() && n.has_tag_name("item")) {
                 let (Some(id), Some(raw_href)) = (item.attribute("id"), item.attribute("href")) else { continue };
-                let media_type = item.attribute("media-type").unwrap_or("").to_string();
-                let properties = item.attribute("properties").unwrap_or("").to_string();
                 let href = normalize_rel_href(raw_href);
                 let mi = MItem {
                     id: id.into(),
                     full_path: join_zip_path(&self.opf_dir, &href),
                     href,
-                    media_type,
-                    properties,
+                    media_type: item.attribute("media-type").unwrap_or("").to_string(),
+                    properties: item.attribute("properties").unwrap_or("").to_string(),
                 };
-                if mi.properties.split_whitespace().any(|p| p == "nav") { nav_item = Some(mi.clone()); }
+                if has_token(&mi.properties, "nav") { nav_item = Some(mi.clone()); }
                 if mi.media_type == "application/x-dtbncx+xml" { ncx_item = Some(mi.clone()); }
-                if mi.properties.split_whitespace().any(|p| p == "cover-image") { cover_item = Some(mi.clone()); }
+                if has_token(&mi.properties, "cover-image") { cover_item = Some(mi.clone()); }
                 manifest.insert(id.to_string(), mi);
             }
         }
@@ -219,12 +301,11 @@ impl<'a> EpubArchive<'a> {
             .as_ref()
             .and_then(|n| read_zip_string(&mut self.zip, &n.full_path).ok().map(|h| parse_nav_toc(&h, &dir_prefix(&n.href))))
             .unwrap_or_default();
-        if toc.is_empty() {
-            if let Some(ncx) = &ncx_item {
-                if let Ok(xml) = read_zip_string(&mut self.zip, &ncx.full_path) {
-                    toc = parse_ncx_toc(&xml, &dir_prefix(&ncx.href));
-                }
-            }
+        if toc.is_empty()
+            && let Some(ncx) = &ncx_item
+            && let Ok(xml) = read_zip_string(&mut self.zip, &ncx.full_path)
+        {
+            toc = parse_ncx_toc(&xml, &dir_prefix(&ncx.href));
         }
 
         let mut title_by_href = HashMap::new();
@@ -261,7 +342,6 @@ impl<'a> EpubArchive<'a> {
         };
 
         Ok(InspectedEpub {
-            sha256: compute_sha256(self.bytes),
             title,
             authors: authors.join(", "),
             language,
@@ -278,22 +358,16 @@ impl<'a> EpubArchive<'a> {
         let guide_skips = parse_opf_guide_skips(&self.opf_xml);
         let mut chapters = Vec::with_capacity(inspected.spine.len());
         let mut lang_sample = String::new();
-        let (mut translatable_chapters, mut skipped_chapters, mut total_blocks, mut translatable_chars) = (0, 0, 0, 0);
+        let (mut total_blocks, mut translatable_chars) = (0, 0);
 
         for sp in &inspected.spine {
-            let full_path = join_zip_path(&self.opf_dir, &sp.href);
-            let html_str = read_zip_string(&mut self.zip, &full_path).unwrap_or_default();
+            let html_str = self.read_entry(&sp.href).unwrap_or_default();
             let blocks = extract_blocks_from_html(&html_str);
-            let char_count: usize = blocks.iter().map(|b| b.text.chars().count()).sum();
             let skip_reason = detect_skip_reason(sp, &html_str, &guide_skips, blocks.len());
-            let auto_skip = skip_reason.is_some();
 
-            if auto_skip {
-                skipped_chapters += 1;
-            } else {
-                translatable_chapters += 1;
+            if skip_reason.is_none() {
                 total_blocks += blocks.len();
-                translatable_chars += char_count;
+                translatable_chars += blocks.iter().map(|b| b.text.chars().count()).sum::<usize>();
                 for b in &blocks {
                     if lang_sample.len() >= 8000 { break; }
                     lang_sample.push_str(&b.text);
@@ -304,9 +378,7 @@ impl<'a> EpubArchive<'a> {
             chapters.push(PreflightChapter {
                 spine_href: sp.href.clone(),
                 title: sp.title.clone(),
-                block_count: blocks.len(),
-                char_count,
-                auto_skip,
+                auto_skip: skip_reason.is_some(),
                 skip_reason,
                 block_hashes: blocks.into_iter().map(|b| b.source_hash).collect(),
             });
@@ -315,119 +387,130 @@ impl<'a> EpubArchive<'a> {
         let (detected_language, detected_language_label) = detect_body_language(&lang_sample, &inspected.language);
         let target_base = target_lang.split('-').next().unwrap_or("zh").to_ascii_lowercase();
         let same_language = detected_language == target_base;
-        let base_tokens = (translatable_chars / 4).max(if total_blocks > 0 { 200 } else { 0 });
-        let (min_tok, max_tok) = if same_language || total_blocks == 0 {
-            (0, 0)
+        // Midpoint of the 2.3x–3.4x prompt+completion overhead over ~4 chars per token.
+        let estimated_tokens = if same_language || total_blocks == 0 {
+            0
         } else {
-            ((base_tokens as f64 * 2.3) as usize, (base_tokens as f64 * 3.4) as usize)
+            ((translatable_chars / 4).max(200) as f64 * 2.85) as usize
         };
 
-        TranslationPreflight {
-            detected_language,
-            detected_language_label,
-            target_lang: target_lang.into(),
-            same_language,
-            total_chapters: chapters.len(),
-            translatable_chapters,
-            skipped_chapters,
-            total_blocks,
-            estimated_tokens_min: min_tok,
-            estimated_tokens_max: max_tok,
-            chapters,
-        }
+        TranslationPreflight { detected_language, detected_language_label, same_language, estimated_tokens, chapters }
     }
 }
 
-pub fn inspect_and_preflight(
-    epub_bytes: &[u8],
-    fallback_filename: &str,
-    target_lang: &str,
-) -> EpubResult<(InspectedEpub, TranslationPreflight)> {
-    let mut ar = EpubArchive::open(epub_bytes)?;
-    let inspected = ar.inspect(fallback_filename, true)?;
-    let preflight = ar.preflight(&inspected, target_lang);
-    Ok((inspected, preflight))
+fn has_token(value: &str, token: &str) -> bool {
+    value.split_whitespace().any(|t| t == token)
 }
 
-pub fn preflight_translation(
-    epub_bytes: &[u8],
-    fallback_filename: &str,
-    target_lang: &str,
-) -> EpubResult<TranslationPreflight> {
-    let mut ar = EpubArchive::open(epub_bytes)?;
-    let inspected = ar.inspect(fallback_filename, false)?;
-    Ok(ar.preflight(&inspected, target_lang))
+/// True if a `type`/`*:type` (e.g. `epub:type`) attribute carries one of `types`,
+/// or a `role` attribute carries one of `roles`.
+pub(super) fn has_semantic(el: &ElementRef<'_>, types: &[&str], roles: &[&str]) -> bool {
+    el.value().attrs().any(|(k, v)| {
+        let k = k.to_ascii_lowercase();
+        let wanted = if k == "role" {
+            roles
+        } else if k == "type" || k.ends_with(":type") {
+            types
+        } else {
+            return false;
+        };
+        v.split_whitespace().any(|t| wanted.contains(&t))
+    })
 }
 
-pub fn extract_chapter_blocks(epub_bytes: &[u8], spine_href: &str) -> EpubResult<Vec<TranslatableBlock>> {
-    EpubArchive::open(epub_bytes)?.read_chapter_blocks(spine_href)
+pub(super) fn is_pagebreak_element(el: &ElementRef<'_>) -> bool {
+    has_semantic(el, &["pagebreak"], &["doc-pagebreak"])
 }
 
-/// Deterministic leaf-block extraction using html5ever (`scraper`) — golden-test parity with browser.
-pub fn extract_blocks_from_html(html_str: &str) -> Vec<TranslatableBlock> {
-    let document = Html::parse_document(html_str);
-    let mut blocks = Vec::new();
-    let mut next_index = 0i32;
+pub(super) fn is_hidden_element(el: &ElementRef<'_>) -> bool {
+    el.value().attrs().any(|(k, v)| {
+        k.eq_ignore_ascii_case("hidden")
+            && !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "until-found")
+    })
+}
 
-    fn is_excluded(el: &ElementRef<'_>) -> bool {
-        let tag = el.value().name();
-        if matches!(tag, "script" | "style" | "svg" | "math" | "pre" | "noscript") {
-            return true;
-        }
-        el.value().attrs().any(|(k, v)| {
-            let kl = k.to_ascii_lowercase();
-            let has = |tok: &str| v.split_whitespace().any(|t| t == tok);
-            (kl == "hidden" && !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "until-found"))
-                || (kl == "role" && (has("doc-pagebreak") || (tag == "nav" && has("doc-toc"))))
-                || ((kl == "epub:type" || kl.ends_with(":type")) && (has("pagebreak") || (tag == "nav" && has("toc"))))
-                || (tag == "nav" && kl == "type" && has("toc"))
-        })
-    }
+/// Subtrees the renderer drops entirely (never shown to readers).
+#[rustfmt::skip]
+pub(super) fn is_dropped_subtree_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "noscript" | "template" | "head" | "link" | "meta" | "base"
+            | "iframe" | "object" | "embed" | "applet" | "foreignobject"
+            | "form" | "input" | "button" | "textarea" | "select" | "option"
+    )
+}
 
-    fn is_candidate(tag: &str) -> bool {
-        matches!(tag, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "figcaption" | "dt" | "dd" | "td" | "th")
-    }
+/// Subtrees that never contribute translatable blocks or block text.
+pub(super) fn is_excluded_element(el: &ElementRef<'_>) -> bool {
+    let tag = el.value().name();
+    is_dropped_subtree_tag(tag)
+        || matches!(tag, "svg" | "math" | "pre")
+        || is_hidden_element(el)
+        || is_pagebreak_element(el)
+        || (tag == "nav" && has_semantic(el, &["toc"], &["doc-toc"]))
+}
 
-    fn has_candidate_descendant(el: ElementRef<'_>) -> bool {
-        el.children().filter_map(ElementRef::wrap).any(|c| {
-            !is_excluded(&c) && (is_candidate(c.value().name()) || has_candidate_descendant(c))
-        })
-    }
+fn is_candidate_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "figcaption" | "dt" | "dd" | "td" | "th"
+    )
+}
 
-    fn collect_text(el: ElementRef<'_>, out: &mut String) {
-        for child in el.children() {
-            match child.value() {
-                Node::Text(t) => out.push_str(t),
-                Node::Element(_) => {
-                    if let Some(ce) = ElementRef::wrap(child).filter(|c| !is_excluded(c)) {
-                        collect_text(ce, out);
-                    }
+fn has_candidate_descendant(el: ElementRef<'_>) -> bool {
+    el.children().filter_map(ElementRef::wrap).any(|c| {
+        !is_excluded_element(&c) && (is_candidate_block_tag(c.value().name()) || has_candidate_descendant(c))
+    })
+}
+
+fn collect_element_text(el: ElementRef<'_>, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(t) => out.push_str(t),
+            Node::Element(_) => {
+                if let Some(ce) = ElementRef::wrap(child).filter(|c| !is_excluded_element(c)) {
+                    collect_element_text(ce, out);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
+}
 
-    fn walk(el: ElementRef<'_>, blocks: &mut Vec<TranslatableBlock>, next_index: &mut i32) {
-        if is_excluded(&el) { return; }
-        if is_candidate(el.value().name()) && !has_candidate_descendant(el) {
+/// The chapter subtree both extraction and rendering start from.
+pub(super) fn chapter_root(doc: &Html) -> ElementRef<'_> {
+    doc.select(&Selector::parse("body").unwrap()).next().unwrap_or_else(|| doc.root_element())
+}
+
+/// Single source of truth for leaf-block detection: translation (via `extract_blocks_from_html`)
+/// and the reader's `data-lecto-block` annotation both consume this list, so indices always agree.
+pub(super) fn collect_blocks(root: ElementRef<'_>) -> Vec<(ElementRef<'_>, TranslatableBlock)> {
+    fn walk<'a>(el: ElementRef<'a>, out: &mut Vec<(ElementRef<'a>, TranslatableBlock)>) {
+        if is_excluded_element(&el) { return; }
+        if is_candidate_block_tag(el.value().name()) && !has_candidate_descendant(el) {
             let mut raw = String::new();
-            collect_text(el, &mut raw);
+            collect_element_text(el, &mut raw);
             let text = normalize_whitespace(&raw);
-            if !text.is_empty() && text.chars().any(char::is_alphabetic) {
+            if text.chars().any(char::is_alphabetic) {
                 let source_hash = compute_sha256(text.as_bytes())[..16].to_string();
-                blocks.push(TranslatableBlock { block_index: *next_index, source_hash, text });
-                *next_index += 1;
+                let block_index = out.len() as i32;
+                out.push((el, TranslatableBlock { block_index, source_hash, text }));
             }
             return;
         }
         for child in el.children().filter_map(ElementRef::wrap) {
-            walk(child, blocks, next_index);
+            walk(child, out);
         }
     }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
+}
 
-    walk(document.root_element(), &mut blocks, &mut next_index);
-    blocks
+/// Deterministic leaf-block extraction using html5ever (`scraper`).
+pub fn extract_blocks_from_html(html_str: &str) -> Vec<TranslatableBlock> {
+    let doc = Html::parse_document(html_str);
+    collect_blocks(chapter_root(&doc)).into_iter().map(|(_, b)| b).collect()
 }
 
 fn lang_label(code: &str) -> String {
@@ -471,7 +554,7 @@ fn detect_skip_reason(
     guide_skips: &HashMap<String, String>,
     block_count: usize,
 ) -> Option<String> {
-    if sp.properties.split_whitespace().any(|p| p == "nav") {
+    if has_token(&sp.properties, "nav") {
         return Some("导航目录页 (nav)".into());
     }
     if let Some(reason) = guide_skips.get(&sp.href) {
@@ -520,12 +603,7 @@ fn parse_nav_toc(nav_html: &str, nav_dir: &str) -> Vec<TocItem> {
     let ol_sel = Selector::parse("ol").unwrap();
     let Some(root_ol) = doc
         .select(&nav_sel)
-        .find(|n| {
-            n.value().attrs().any(|(k, v)| {
-                (k.ends_with("type") && v.split_whitespace().any(|t| t == "toc"))
-                    || (k == "role" && v == "doc-toc")
-            })
-        })
+        .find(|n| has_semantic(n, &["toc"], &["doc-toc"]))
         .or_else(|| doc.select(&nav_sel).next())
         .and_then(|nav| nav.select(&ol_sel).next())
     else {
@@ -590,22 +668,22 @@ fn collect_toc_titles(items: &[TocItem], map: &mut HashMap<String, String>) {
     }
 }
 
-fn read_zip_bytes(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> EpubResult<Vec<u8>> {
+fn read_zip_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> EpubResult<Vec<u8>> {
     let mut entry = archive.by_name(path).map_err(|_| EpubError::MissingEntry(path.into()))?;
     let mut buf = Vec::with_capacity(entry.size() as usize);
     entry.read_to_end(&mut buf)?;
     Ok(buf)
 }
 
-fn read_zip_string(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> EpubResult<String> {
+fn read_zip_string<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> EpubResult<String> {
     Ok(String::from_utf8_lossy(&read_zip_bytes(archive, path)?).into_owned())
 }
 
-fn dir_prefix(path: &str) -> String {
+pub(super) fn dir_prefix(path: &str) -> String {
     path.rfind('/').map_or_else(String::new, |i| path[..=i].into())
 }
 
-fn join_rel_href(base_dir: &str, raw: &str) -> String {
+pub(super) fn join_rel_href(base_dir: &str, raw: &str) -> String {
     let (path_part, frag) = raw.split_once('#').map_or((raw, None), |(p, f)| (p, Some(f)));
     let decoded = percent_decode_str(path_part.trim()).decode_utf8_lossy();
     let combined = if base_dir.is_empty() || decoded.starts_with('/') {
@@ -621,7 +699,7 @@ fn join_rel_href(base_dir: &str, raw: &str) -> String {
 }
 
 fn join_zip_path(opf_dir: &str, rel_href: &str) -> String {
-    normalize_path_segments(&if opf_dir.is_empty() { rel_href.into() } else { format!("{opf_dir}{rel_href}") })
+    normalize_path_segments(&format!("{opf_dir}{rel_href}"))
 }
 
 fn normalize_path_segments(path: &str) -> String {
@@ -672,28 +750,5 @@ mod tests {
         assert_eq!(blocks[3].text, "First item");
         assert_eq!(blocks[4].text, "Second item");
         assert_eq!(blocks[0].source_hash.len(), 16);
-    }
-
-    #[test]
-    fn excludes_epub3_pagebreak_markers_and_hidden_elements_from_blocks() {
-        let html = r#"<?xml version="1.0" encoding="utf-8"?>
-        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-          <body>
-            <section>
-              <div><span epub:type="pagebreak" role="doc-pagebreak" id="page_1"><span id="p1" hidden="hidden">1</span><span aria-hidden="true" class="page-number">Page 1</span></span></div>
-              <h1>Introduction</h1>
-              <p>This truly makes a <span epub:type="pagebreak" role="doc-pagebreak" id="page_2"><span id="p2" hidden="hidden">2</span><span aria-hidden="true" class="page-number">Page 2</span></span>difference to daily life.</p>
-              <p><span epub:type="pagebreak" id="page_51">Page 51</span>The unemployed welfare state</p>
-              <p>Visible <span hidden>secret metadata</span>text remains clean.</p>
-              <p><span role="doc-pagebreak">Page 52</span></p>
-            </section>
-          </body>
-        </html>"#;
-        let blocks = extract_blocks_from_html(html);
-        assert_eq!(blocks.len(), 4);
-        assert_eq!(blocks[0].text, "Introduction");
-        assert_eq!(blocks[1].text, "This truly makes a difference to daily life.");
-        assert_eq!(blocks[2].text, "The unemployed welfare state");
-        assert_eq!(blocks[3].text, "Visible text remains clean.");
     }
 }

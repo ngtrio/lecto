@@ -28,17 +28,13 @@ impl LocalFsStore {
         Self { root: root.into() }
     }
 
-    fn object_path(&self, kind: BlobKind, key: &str) -> PathBuf {
+    /// Keys are internally generated `<sha256 hex>.<ext>` names, sharded by their first two byte pairs.
+    pub fn path(&self, kind: BlobKind, key: &str) -> PathBuf {
         let dir = match kind {
             BlobKind::Book => "blobs",
             BlobKind::Cover => "covers",
         };
-        let clean: String = key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .collect();
-        let (p1, p2) = if clean.len() >= 4 { (&clean[0..2], &clean[2..4]) } else { ("00", "00") };
-        self.root.join(dir).join(p1).join(p2).join(clean)
+        self.root.join(dir).join(&key[0..2]).join(&key[2..4]).join(key)
     }
 
     async fn atomic_write(path: &Path, bytes: &[u8]) -> StorageResult<()> {
@@ -56,7 +52,7 @@ impl LocalFsStore {
     }
 
     pub async fn put_immutable(&self, kind: BlobKind, key: &str, bytes: &[u8]) -> StorageResult<()> {
-        let path = self.object_path(kind, key);
+        let path = self.path(kind, key);
         if !tokio::fs::try_exists(&path).await? {
             Self::atomic_write(&path, bytes).await?;
         }
@@ -64,19 +60,15 @@ impl LocalFsStore {
     }
 
     pub async fn get_bytes(&self, kind: BlobKind, key: &str) -> StorageResult<Vec<u8>> {
-        match tokio::fs::read(self.object_path(kind, key)).await {
+        match tokio::fs::read(self.path(kind, key)).await {
             Ok(b) => Ok(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StorageError::NotFound(key.into())),
             Err(e) => Err(StorageError::Io(e)),
         }
     }
 
-    pub async fn exists(&self, kind: BlobKind, key: &str) -> StorageResult<bool> {
-        Ok(tokio::fs::try_exists(self.object_path(kind, key)).await?)
-    }
-
     pub async fn delete(&self, kind: BlobKind, key: &str) -> StorageResult<()> {
-        match tokio::fs::remove_file(self.object_path(kind, key)).await {
+        match tokio::fs::remove_file(self.path(kind, key)).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StorageError::Io(e)),

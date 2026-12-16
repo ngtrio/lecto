@@ -39,10 +39,3 @@ pub async fn ensure_book_exists(db: &DbPool, book_id: &str) -> AppResult<()> {
     exists.map(|_| ()).ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))
 }
 
-pub fn normalize_bilingual_mode(raw: &str) -> String {
-    match raw {
-        "original" | "dual" | "translated" => raw.to_string(),
-        "mask" => "dual".to_string(),
-        _ => "original".to_string(),
-    }
-}

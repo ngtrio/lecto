@@ -1,0 +1,17 @@
+[
+  {
+    "block_index": 0,
+    "source_hash": "a5e7383743328245",
+    "text": "Chapter 4: Controls & Markers"
+  },
+  {
+    "block_index": 1,
+    "source_hash": "d7ece4b8f33e0979",
+    "text": "Visible paragraph with an inline button stripped from text."
+  },
+  {
+    "block_index": 2,
+    "source_hash": "1f1892def754cfb4",
+    "text": "Final paragraph aligned at index two."
+  }
+]

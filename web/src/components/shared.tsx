@@ -18,38 +18,18 @@ import type {
   HighlightDto,
   TocItem,
 } from '@/lib/api/client';
-import { HIGHLIGHT_COLORS } from '@/lib/foliate-adapter/bilingualLayer';
+import { HIGHLIGHT_COLOR_KEYS as COLOR_KEYS, HIGHLIGHT_COLORS } from '@/lib/reader-engine';
 import { useUiStore } from '@/stores/uiStore';
 
-export const STATUS_LABELS: Record<string, string> = {
-  all: '全部书籍',
-  reading: '在读',
-  unread: '想读',
-  finished: '已读',
-};
+export { COLOR_KEYS };
 
-export const MODE_LABELS: Record<string, string> = {
-  original: '纯原文',
-  dual: '逐段双语',
-  translated: '纯译文',
-};
-
-export const TARGET_LANG_OPTIONS = [
-  { value: 'zh-CN', label: '简体中文 (zh-CN)' },
-  { value: 'zh-TW', label: '繁體中文 (zh-TW)' },
-  { value: 'ja', label: '日本語 (ja)' },
-  { value: 'ko', label: '한국어 (ko)' },
-  { value: 'en', label: 'English (en)' },
-];
-
-export const COLOR_KEYS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink', 'purple'];
+export const STATUS_LABELS: Record<string, string> = { all: '全部书籍', reading: '在读', unread: '想读', finished: '已读' };
+export const MODE_LABELS: Record<string, string> = { original: '纯原文', dual: '逐段双语', translated: '纯译文' };
 
 export function useEscapeKey(active: boolean, onEscape: () => void) {
   useEffect(() => {
     if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onEscape();
-    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onEscape(); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [active, onEscape]);
@@ -81,24 +61,22 @@ export function useToastMutation<TData, TVars = void>({
 }
 
 export function BrandMark({ size = 'sm' }: { size?: 'sm' | 'md' }) {
-  return (
-    <span
-      className={`font-editorial inline-flex items-center justify-center font-bold lecto-btn-ink ${
-        size === 'md' ? 'h-9 w-9 rounded-lg text-[17px]' : 'h-6 w-6 rounded-md text-[13px]'
-      }`}
-    >
-      L
-    </span>
-  );
+  const cls = size === 'md' ? 'h-9 w-9 rounded-lg text-[17px]' : 'h-6 w-6 rounded-md text-[13px]';
+  return <span className={`font-editorial inline-flex items-center justify-center font-bold lecto-btn-ink ${cls}`}>L</span>;
 }
 
-export function ProgressBar({ pct, className = '' }: { pct: number; className?: string }) {
+export function ProgressBar({
+  pct,
+  className = '',
+  barClassName = 'bg-[var(--accent)]',
+}: {
+  pct: number;
+  className?: string;
+  barClassName?: string;
+}) {
   return (
     <div className={`h-1 overflow-hidden rounded-full bg-[var(--bg-subtle)] ${className}`}>
-      <div
-        className="h-full rounded-full bg-[var(--accent)] transition-all"
-        style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
-      />
+      <div className={`h-full rounded-full transition-all ${barClassName}`} style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
     </div>
   );
 }
@@ -123,10 +101,7 @@ export function Modal({
   useEscapeKey(open, onClose);
   if (!open) return null;
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs" onClick={onClose}>
       <div
         role="dialog"
         aria-label={title}
@@ -138,12 +113,7 @@ export function Modal({
             {icon}
             <strong className="text-[15px] text-[var(--ink-primary)]">{title}</strong>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
-            title="关闭 (Esc)"
-          >
+          <button type="button" onClick={onClose} className="rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]" title="关闭 (Esc)">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -158,12 +128,13 @@ export function Modal({
   );
 }
 
-export function computeJobPct(job?: ActiveTranslationJobSummary | null): number {
-  if (!job) return 0;
-  if (job.total_blocks && job.total_blocks > 0) {
-    return Math.min(100, Math.round(((job.completed_blocks ?? 0) / job.total_blocks) * 100));
-  }
-  return job.total_chapters > 0 ? Math.min(100, Math.round((job.completed_chapters / job.total_chapters) * 100)) : 0;
+/** Job progress measured in blocks when the worker reports them, otherwise in chapters. */
+export function jobProgress(job: ActiveTranslationJobSummary) {
+  const byBlocks = Boolean(job.total_blocks);
+  const done = byBlocks ? (job.completed_blocks ?? 0) : job.completed_chapters;
+  const total = byBlocks ? job.total_blocks! : job.total_chapters;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  return { done, total, unit: byBlocks ? '段' : '章', pct };
 }
 
 export function TranslationJobBadge({
@@ -176,34 +147,22 @@ export function TranslationJobBadge({
   compact?: boolean;
 }) {
   if (job) {
-    const pct = computeJobPct(job);
+    const { pct } = jobProgress(job);
     const active = job.status === 'running' || job.status === 'queued';
     const paused = job.status === 'paused';
     const label =
-      job.status === 'running'
-        ? `翻译中 ${pct}%`
-        : job.status === 'queued'
-          ? '排队中'
-          : paused
-            ? `已暂停 ${pct}%`
-            : `部分异常 (${job.failed_blocks_count})`;
+      job.status === 'running' ? `翻译中 ${pct}%`
+      : job.status === 'queued' ? '排队中'
+      : paused ? `已暂停 ${pct}%`
+      : `部分异常 (${job.failed_blocks_count})`;
     const cls = active
       ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
       : paused
         ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
         : 'bg-[var(--danger-soft)] text-[var(--danger)]';
     return (
-      <span
-        className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${cls}`}
-        title={job.pause_reason || undefined}
-      >
-        {active ? (
-          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-        ) : paused ? (
-          <Pause className="h-2.5 w-2.5" />
-        ) : (
-          <AlertTriangle className="h-2.5 w-2.5" />
-        )}
+      <span className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${cls}`} title={job.pause_reason || undefined}>
+        {active ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : paused ? <Pause className="h-2.5 w-2.5" /> : <AlertTriangle className="h-2.5 w-2.5" />}
         {label}
       </span>
     );
@@ -222,7 +181,7 @@ export function TranslationJobBadge({
   return null;
 }
 
-export function flattenTocMap(items: TocItem[], map = new Map<string, { title: string; order: number }>()) {
+function flattenTocMap(items: TocItem[], map = new Map<string, { title: string; order: number }>()) {
   for (const item of items) {
     const base = item.href.split('#')[0].trim();
     if (base && !map.has(base)) map.set(base, { title: item.title, order: map.size });
@@ -234,44 +193,34 @@ export function flattenTocMap(items: TocItem[], map = new Map<string, { title: s
 export function TocTree({
   items,
   cachedSet,
-  currentHref,
   onSelect,
   depth = 0,
 }: {
   items: TocItem[];
   cachedSet?: Set<string>;
-  currentHref?: string;
   onSelect: (href: string) => void;
   depth?: number;
 }) {
-  if (!items.length) {
-    return <p className="py-6 text-center text-[12.5px] text-[var(--ink-muted)]">本书未提供目录结构。</p>;
-  }
+  if (!items.length) return <p className="py-6 text-center text-[12.5px] text-[var(--ink-muted)]">本书未提供目录结构。</p>;
   return (
     <ul className="space-y-0.5">
       {items.map((item, idx) => {
         const base = item.href.split('#')[0].trim();
-        const active = Boolean(currentHref && base && base === currentHref.split('#')[0].trim());
-        const cached = Boolean(cachedSet && base && cachedSet.has(base));
         return (
           <li key={`${item.href}-${idx}`}>
             <button
               type="button"
               onClick={() => item.href && onSelect(item.href)}
-              className={`flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2 text-left text-[12.5px] transition ${
-                active
-                  ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
-                  : 'text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]'
-              }`}
+              className="flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2 text-left text-[12.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
               style={{ paddingLeft: `${depth * 14 + 8}px` }}
             >
               <span className="truncate">{item.title}</span>
-              {cached && (
+              {Boolean(base && cachedSet?.has(base)) && (
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--success)]" title="本章已有共享译文缓存" />
               )}
             </button>
-            {item.children && item.children.length > 0 && (
-              <TocTree items={item.children} cachedSet={cachedSet} currentHref={currentHref} onSelect={onSelect} depth={depth + 1} />
+            {Boolean(item.children?.length) && (
+              <TocTree items={item.children!} cachedSet={cachedSet} onSelect={onSelect} depth={depth + 1} />
             )}
           </li>
         );
@@ -284,21 +233,22 @@ export function HighlightsList({
   highlights,
   toc,
   isLoading,
-  searchable = false,
+  variant = 'default',
   onJump,
   onUpdate,
   onDelete,
   onExport,
 }: {
   highlights: HighlightDto[];
-  toc: TocItem[];
+  toc?: TocItem[];
   isLoading?: boolean;
-  searchable?: boolean;
+  variant?: 'default' | 'reader';
   onJump: (h: HighlightDto) => void;
-  onUpdate: (id: string, patch: { color?: HighlightColor; note?: string }) => Promise<void> | void;
-  onDelete: (id: string) => Promise<void> | void;
+  onUpdate: (id: string, patch: { color?: HighlightColor; note?: string }) => Promise<unknown> | void;
+  onDelete: (id: string) => Promise<unknown> | void;
   onExport: () => void;
 }) {
+  const isReader = variant === 'reader';
   const [colorFilter, setColorFilter] = useState<'all' | HighlightColor>('all');
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -306,14 +256,21 @@ export function HighlightsList({
   const [editColor, setEditColor] = useState<HighlightColor>('yellow');
   const [saving, setSaving] = useState(false);
 
-  const grouped = useMemo(() => {
-    const tocMap = flattenTocMap(toc);
+  const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const filtered = highlights.filter((h) => {
-      if (colorFilter !== 'all' && h.color !== colorFilter) return false;
-      if (q && !h.quoted_text.toLowerCase().includes(q) && !h.note.toLowerCase().includes(q) && !h.chapter_title.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    return highlights.filter(
+      (h) =>
+        (colorFilter === 'all' || h.color === colorFilter) &&
+        (!q ||
+          h.quoted_text.toLowerCase().includes(q) ||
+          h.note.toLowerCase().includes(q) ||
+          h.chapter_title.toLowerCase().includes(q)),
+    );
+  }, [highlights, colorFilter, search]);
+
+  const grouped = useMemo(() => {
+    if (!toc) return null;
+    const tocMap = flattenTocMap(toc);
     const byHref = new Map<string, { title: string; order: number; items: HighlightDto[] }>();
     filtered.forEach((h, i) => {
       const href = h.spine_href.split('#')[0].trim();
@@ -329,39 +286,157 @@ export function HighlightsList({
       }
     });
     return Array.from(byHref.values()).sort((a, b) => a.order - b.order);
-  }, [highlights, toc, colorFilter, search]);
+  }, [filtered, toc]);
+
+  const renderCard = (h: HighlightDto) => {
+    const bar = HIGHLIGHT_COLORS[h.color]?.bar ?? HIGHLIGHT_COLORS.yellow.bar;
+    const isEd = editingId === h.id;
+    return (
+      <div
+        key={h.id}
+        className={
+          isReader
+            ? 'border border-[var(--border-hairline)] border-l-2 bg-[var(--bg-canvas)] p-3.5'
+            : 'rounded-lg border border-[var(--border-hairline)] border-l-[3px] bg-[var(--bg-surface)] p-3 text-[12.5px]'
+        }
+        style={{ borderLeftColor: bar }}
+      >
+        {isReader && (
+          <div className="font-r-mono mb-1 text-[10px] tracking-[0.08em] text-[var(--ink-muted)] uppercase">
+            {h.chapter_title || 'EXCERPT'}
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => onJump(h)}
+          className={`block w-full text-left leading-relaxed text-[var(--ink-primary)] transition hover:text-[var(--accent)] ${
+            isReader ? 'font-r-orig text-[13.5px] italic' : 'font-editorial'
+          }`}
+        >
+          “{h.quoted_text}”
+        </button>
+
+        {isEd ? (
+          <div className="mt-2.5 space-y-2">
+            <div className="flex items-center gap-1.5">
+              {COLOR_KEYS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setEditColor(c)}
+                  className={`h-4 w-4 rounded-full ${editColor === c ? 'ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-70'}`}
+                  style={{ background: HIGHLIGHT_COLORS[c].bar }}
+                />
+              ))}
+            </div>
+            <textarea
+              rows={isReader ? 3 : 2}
+              value={editNote}
+              onChange={(e) => setEditNote(e.target.value)}
+              placeholder="写下你的批注…"
+              className={
+                isReader
+                  ? 'w-full resize-y border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 text-[12.5px] outline-none focus:border-[var(--accent)]'
+                  : 'lecto-input text-[12px]'
+              }
+            />
+            <div className={`flex justify-end gap-2 text-[11px] ${isReader ? 'font-r-mono' : ''}`}>
+              <button
+                type="button"
+                onClick={() => setEditingId(null)}
+                className={`px-2 py-1 text-[var(--ink-muted)] ${isReader ? '' : 'rounded hover:bg-[var(--bg-subtle)]'}`}
+              >
+                {isReader ? 'CANCEL' : '取消'}
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    await onUpdate(h.id, { color: editColor, note: editNote });
+                    setEditingId(null);
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                className={`lecto-btn-ink inline-flex items-center gap-1 px-2.5 py-1 font-medium ${isReader ? '' : 'rounded'}`}
+              >
+                <Check className="h-3 w-3" /> {isReader ? 'SAVE' : '保存'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {h.note && <p className="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--ink-secondary)]">{h.note}</p>}
+            <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
+              <span className={isReader ? 'font-r-mono text-[10.5px]' : ''}>{new Date(h.created_at).toLocaleDateString()}</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => { setEditingId(h.id); setEditNote(h.note); setEditColor(h.color); }}
+                  className="rounded p-1 hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  title="编辑批注"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(h.id)}
+                  className="rounded p-1 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                  title="删除划线"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-3">
-      {searchable && (
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--ink-muted)]" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索划线原文或批注…"
-            className="lecto-input pl-8 py-1.5 text-[12.5px]"
-          />
-        </div>
-      )}
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-muted)]" />
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索划线或批注…"
+          className={
+            isReader
+              ? 'w-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] py-1.5 pr-3 pl-8 text-[12.5px] outline-none focus:border-[var(--accent)]'
+              : 'lecto-input py-1.5 pl-8 text-[12.5px]'
+          }
+        />
+      </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => setColorFilter('all')}
-            className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-              colorFilter === 'all' ? 'lecto-btn-ink' : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
-            }`}
+            className={
+              isReader
+                ? `font-r-mono border px-2 py-0.5 text-[10.5px] transition ${
+                    colorFilter === 'all'
+                      ? 'lecto-btn-ink border-[var(--accent)]'
+                      : 'border-[var(--border-hairline)] text-[var(--ink-muted)]'
+                  }`
+                : `rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                    colorFilter === 'all' ? 'lecto-btn-ink' : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
+                  }`
+            }
           >
-            全部 ({highlights.length})
+            {isReader ? `ALL ${highlights.length}` : `全部 (${highlights.length})`}
           </button>
           {COLOR_KEYS.map((c) => (
             <button
               key={c}
               type="button"
               onClick={() => setColorFilter(colorFilter === c ? 'all' : c)}
-              className={`h-5 w-5 rounded-full transition ${
+              className={`${isReader ? 'h-4 w-4' : 'h-5 w-5'} rounded-full transition ${
                 colorFilter === c ? 'scale-110 ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-80 hover:opacity-100'
               }`}
               style={{ background: HIGHLIGHT_COLORS[c].bar }}
@@ -373,118 +448,37 @@ export function HighlightsList({
           type="button"
           onClick={onExport}
           disabled={highlights.length === 0}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+          className={
+            isReader
+              ? 'font-r-mono inline-flex items-center gap-1 border border-[var(--border-strong)] px-2.5 py-1 text-[11px] text-[var(--ink-primary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40'
+              : 'inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45'
+          }
         >
-          <Download className="h-3 w-3" />
-          导出 MD
+          <Download className="h-3 w-3" /> 导出 MD
         </button>
       </div>
 
       {isLoading ? (
         <p className="py-8 text-center text-[12.5px] text-[var(--ink-muted)]">正在加载划线与笔记…</p>
-      ) : grouped.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-8 text-center text-[12.5px] text-[var(--ink-muted)]">
-          {highlights.length === 0 ? '暂无划线。在阅读器中选中文本即可添加多色高亮与批注。' : '当前筛选条件下暂无划线。'}
+      ) : filtered.length === 0 ? (
+        <div
+          className={`border border-dashed px-4 py-8 text-center text-[12.5px] text-[var(--ink-muted)] ${
+            isReader ? 'border-[var(--border-strong)]' : 'rounded-xl border-[var(--border-hairline)]'
+          }`}
+        >
+          {highlights.length === 0 ? '暂无划线。在正文选中文本即可高亮、记笔记或 AI 释义。' : '当前筛选条件下暂无匹配笔记。'}
         </div>
-      ) : (
+      ) : grouped ? (
         grouped.map((g) => (
           <div key={g.title} className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+            <div className="text-[11px] font-semibold tracking-wider text-[var(--ink-muted)] uppercase">
               {g.title} ({g.items.length})
             </div>
-            {g.items.map((h) => {
-              const bar = HIGHLIGHT_COLORS[h.color]?.bar ?? HIGHLIGHT_COLORS.yellow.bar;
-              const isEd = editingId === h.id;
-              return (
-                <div
-                  key={h.id}
-                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[12.5px]"
-                  style={{ borderLeftWidth: '3px', borderLeftColor: bar }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onJump(h)}
-                    className="font-editorial block w-full text-left leading-relaxed text-[var(--ink-primary)] hover:text-[var(--accent)]"
-                  >
-                    “{h.quoted_text}”
-                  </button>
-                  {isEd ? (
-                    <div className="mt-2.5 space-y-2">
-                      <div className="flex items-center gap-1.5">
-                        {COLOR_KEYS.map((c) => (
-                          <button
-                            key={c}
-                            type="button"
-                            onClick={() => setEditColor(c)}
-                            className={`h-4 w-4 rounded-full ${editColor === c ? 'ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-70'}`}
-                            style={{ background: HIGHLIGHT_COLORS[c].bar }}
-                          />
-                        ))}
-                      </div>
-                      <textarea
-                        rows={2}
-                        value={editNote}
-                        onChange={(e) => setEditNote(e.target.value)}
-                        placeholder="写下你的批注…"
-                        className="lecto-input text-[12px]"
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setEditingId(null)}
-                          className="rounded px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={async () => {
-                            setSaving(true);
-                            try {
-                              await onUpdate(h.id, { color: editColor, note: editNote });
-                              setEditingId(null);
-                            } finally {
-                              setSaving(false);
-                            }
-                          }}
-                          className="lecto-btn-ink inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium"
-                        >
-                          <Check className="h-3 w-3" /> 保存
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      {h.note && <p className="mt-1.5 whitespace-pre-wrap text-[12px] text-[var(--ink-secondary)]">{h.note}</p>}
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-                        <span>{new Date(h.created_at).toLocaleDateString()}</span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => { setEditingId(h.id); setEditNote(h.note); setEditColor(h.color); }}
-                            className="rounded p-1 hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                            title="编辑批注"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDelete(h.id)}
-                            className="rounded p-1 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                            title="删除划线"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              );
-            })}
+            {g.items.map(renderCard)}
           </div>
         ))
+      ) : (
+        <div className="space-y-3">{filtered.map(renderCard)}</div>
       )}
     </div>
   );

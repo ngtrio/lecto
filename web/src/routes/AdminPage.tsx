@@ -1,18 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { ArrowLeft, Copy, ImagePlus, ShieldAlert, UserPlus } from 'lucide-react';
 import { AdminBooksWorkbench } from '@/components/AdminBooksWorkbench';
 import { AiConfigForm } from '@/components/AiConfigForm';
 import { BookCover } from '@/components/BookCover';
 import { Modal, useToastMutation } from '@/components/shared';
-import {
-  api,
-  type AiConfigPatch,
-  type BookSummaryDto,
-  type TestAiConnectionResponse,
-  type UploadedBookResult,
-} from '@/lib/api/client';
+import { api, type BookSummaryDto } from '@/lib/api/client';
 import { useUiStore } from '@/stores/uiStore';
 
 export interface AdminSearch {
@@ -20,40 +14,46 @@ export interface AdminSearch {
   edit?: string;
 }
 
-const EMPTY_META = { title: '', authors: '', language: '', publisher: '', isbn: '', tags: '', description: '' };
+const EMPTY_META = { title: '', authors: '', language: '', publisher: '', isbn: '', description: '' };
+type MetaKey = keyof typeof EMPTY_META;
+
+const META_ROWS: { cols?: string; fields: [MetaKey, string, string?, string?][] }[] = [
+  { fields: [['title', '书名']] },
+  { cols: 'grid grid-cols-1 gap-3 sm:grid-cols-3', fields: [['authors', '作者', 'sm:col-span-2'], ['language', '语言码', undefined, 'en / zh-CN']] },
+  { cols: 'grid grid-cols-2 gap-3', fields: [['publisher', '出版社'], ['isbn', 'ISBN']] },
+];
+
 const EMPTY_USER = { username: '', display_name: '', password: '' };
 
 export function AdminPage() {
-  const search = useSearch({ from: '/admin' }) as AdminSearch;
+  const search = useSearch({ from: '/admin' });
   const navigate = useNavigate({ from: '/admin' });
-  const qc = useQueryClient();
   const pushToast = useUiStore((s) => s.pushToast);
 
   const activeTab = search.tab || 'books';
+  const editBookId = search.edit ?? null;
   const coverInputRef = useRef<HTMLInputElement>(null);
 
-  const [uploadLogs, setUploadLogs] = useState<UploadedBookResult[]>([]);
-  const [editBookId, setEditBookId] = useState<string | null>(search.edit || null);
   const [deleteBookTarget, setDeleteBookTarget] = useState<BookSummaryDto | null>(null);
   const [meta, setMeta] = useState(EMPTY_META);
-  const [aiTestResult, setAiTestResult] = useState<TestAiConnectionResponse | null>(null);
   const [inviteUrl, setInviteUrl] = useState('');
   const [newUserOpen, setNewUserOpen] = useState(false);
   const [newUser, setNewUser] = useState(EMPTY_USER);
 
-  useEffect(() => { if (search.edit) setEditBookId(search.edit); }, [search.edit]);
+  const setEditBookId = (id: string | null) =>
+    navigate({ search: (s: AdminSearch) => ({ ...s, edit: id ?? undefined }), replace: true });
 
   const { data: globalAi, isLoading: aiConfigLoading } = useQuery({
     queryKey: ['admin-ai-config'],
-    queryFn: () => api.adminGetAiConfig(),
+    queryFn: api.adminGetAiConfig,
   });
   const { data: booksRes } = useQuery({
     queryKey: ['books', 'admin-all'],
-    queryFn: () => api.listBooks({ sort: 'added', limit: 200 }),
+    queryFn: () => api.listBooks({ sort: 'added' }),
   });
   const { data: users = [] } = useQuery({
     queryKey: ['admin-users'],
-    queryFn: () => api.adminListUsers(),
+    queryFn: api.adminListUsers,
     enabled: activeTab === 'users',
   });
   const { data: editingDetail } = useQuery({
@@ -70,56 +70,15 @@ export function AdminPage() {
       language: editingDetail.language,
       publisher: editingDetail.publisher,
       isbn: editingDetail.isbn,
-      tags: editingDetail.tags.join(', '),
       description: editingDetail.description,
     });
   }, [editingDetail]);
 
-  const uploadMut = useToastMutation({
-    mutationFn: (files: File[]) => api.adminUploadBooks(files),
-    invalidate: [['books'], ['tags']],
-    onSuccess: (res) => {
-      setUploadLogs((prev) => [...res.results, ...prev].slice(0, 10));
-      const added = res.results.filter((r) => !r.duplicate).length;
-      const dups = res.results.length - added;
-      if (added > 0 && dups > 0) pushToast(`已入库 ${added} 本新书，跳过 ${dups} 本重复文件`, 'success');
-      else if (added > 0) pushToast(`成功入库 ${added} 本 EPUB 并完成正文体检`, 'success');
-      else pushToast('检测到重复文件（SHA-256 一致），已自动跳过');
-    },
-  });
-
-  const saveGlobalAiMut = useToastMutation({
-    mutationFn: (patch: AiConfigPatch) => api.adminUpdateAiConfig(patch),
-    invalidate: [['user-ai-settings'], ['admin-book-workbench']],
-    successMessage: '全局 AI 配置已 AES-256-GCM 加密保存',
-    onSuccess: (res) => qc.setQueryData(['admin-ai-config'], res),
-  });
-
-  const testGlobalAiMut = useToastMutation({
-    mutationFn: (req: { base_url?: string; api_key?: string; model?: string }) => api.adminTestAiConfig(req),
-    onSuccess: (res) => {
-      setAiTestResult(res);
-      pushToast(res.ok ? `全局 AI 连通性测试通过（${res.latency_ms}ms）` : res.error || '连通性测试失败', res.ok ? 'success' : 'error');
-    },
-  });
-
   const saveMetaMut = useToastMutation({
-    mutationFn: () =>
-      api.adminUpdateBook(editBookId!, {
-        title: meta.title,
-        authors: meta.authors,
-        language: meta.language,
-        publisher: meta.publisher,
-        isbn: meta.isbn,
-        description: meta.description,
-        tags: meta.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-      }),
-    invalidate: [['books'], ['tags'], ['book-detail', editBookId], ['admin-book-workbench', editBookId]],
+    mutationFn: () => api.adminUpdateBook(editBookId!, meta),
+    invalidate: [['books'], ['book-detail', editBookId], ['admin-book-workbench', editBookId]],
     successMessage: '书籍元数据已更新（原 EPUB 文件未改动）',
-    onSuccess: () => {
-      setEditBookId(null);
-      navigate({ search: { tab: 'books' }, replace: true });
-    },
+    onSuccess: () => setEditBookId(null),
   });
 
   const replaceCoverMut = useToastMutation({
@@ -129,24 +88,26 @@ export function AdminPage() {
   });
 
   const deleteBookMut = useToastMutation({
-    mutationFn: (id: string) => api.adminDeleteBook(id),
-    invalidate: [['books'], ['tags'], ['admin-book-workbench']],
+    mutationFn: api.adminDeleteBook,
+    invalidate: [['books'], ['admin-book-workbench']],
     successMessage: '书籍已永久删除',
     onSuccess: () => setDeleteBookTarget(null),
   });
 
+  const copyInvite = (url: string) => navigator.clipboard?.writeText(url).catch(() => {});
+
   const createInviteMut = useToastMutation({
-    mutationFn: () => api.adminCreateInvite(),
+    mutationFn: api.adminCreateInvite,
     onSuccess: (res) => {
       const url = `${window.location.origin}/invite/${res.token}`;
       setInviteUrl(url);
-      navigator.clipboard?.writeText(url).catch(() => {});
+      copyInvite(url);
       pushToast('一次性邀请链接已生成并复制', 'success');
     },
   });
 
   const createUserMut = useToastMutation({
-    mutationFn: () => api.adminCreateUser({ ...newUser, role: 'member' }),
+    mutationFn: () => api.adminCreateUser(newUser),
     invalidate: [['admin-users']],
     successMessage: '已创建家庭成员账号',
     onSuccess: () => { setNewUserOpen(false); setNewUser(EMPTY_USER); },
@@ -157,13 +118,6 @@ export function AdminPage() {
     invalidate: [['admin-users']],
     successMessage: '成员状态已更新',
   });
-
-  const handleFiles = (fileList: FileList | null) => {
-    if (!fileList?.length) return;
-    const epubs = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith('.epub'));
-    if (!epubs.length) { pushToast('仅支持上传标准 .epub 文件', 'error'); return; }
-    uploadMut.mutate(epubs);
-  };
 
   const allBooks = booksRes?.items ?? [];
 
@@ -209,12 +163,8 @@ export function AdminPage() {
           <AdminBooksWorkbench
             books={allBooks}
             aiReady={Boolean(globalAi?.configured)}
-            uploading={uploadMut.isPending}
-            uploadLogs={uploadLogs}
-            onClearUploadLogs={() => setUploadLogs([])}
-            onUploadFiles={handleFiles}
-            onEditBook={(id) => setEditBookId(id)}
-            onDeleteBook={(b) => setDeleteBookTarget(b)}
+            onEditBook={setEditBookId}
+            onDeleteBook={setDeleteBookTarget}
             onOpenAiTab={() => navigate({ search: { tab: 'ai' } })}
           />
         )}
@@ -228,30 +178,14 @@ export function AdminPage() {
                   作为全站默认翻译与划词释义通道，API Key 经 AES-256-GCM 加密存储，全站译文缓存跨成员共享复用。
                 </p>
               </div>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                  globalAi?.configured ? 'bg-[var(--success-soft)] text-[var(--success)]' : 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                }`}
-              >
+              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${globalAi?.configured ? 'bg-[var(--success-soft)] text-[var(--success)]' : 'bg-[var(--accent-soft)] text-[var(--accent)]'}`}>
                 {globalAi?.configured ? '已配置 · 全局生效' : '未配置'}
               </span>
             </div>
-
             {aiConfigLoading ? (
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-10 text-center text-[13px] text-[var(--ink-muted)]">
-                正在读取全局 AI 配置…
-              </div>
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-10 text-center text-[13px] text-[var(--ink-muted)]">正在读取全局 AI 配置…</div>
             ) : (
-              <AiConfigForm
-                initial={globalAi}
-                saving={saveGlobalAiMut.isPending}
-                testing={testGlobalAiMut.isPending}
-                testResult={aiTestResult}
-                saveLabel="保存全局配置"
-                onSave={(patch) => saveGlobalAiMut.mutate(patch)}
-                onTest={(req) => testGlobalAiMut.mutate(req)}
-                onClearTest={() => setAiTestResult(null)}
-              />
+              <AiConfigForm initial={globalAi} />
             )}
           </section>
         )}
@@ -261,24 +195,13 @@ export function AdminPage() {
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="font-editorial text-[20px] font-semibold">家庭成员管理</h1>
-                <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
-                  公开注册已关闭；成员仅见纯净阅读前台，个人进度、划线与书架严格隔离。
-                </p>
+                <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">公开注册已关闭；成员仅见纯净阅读前台，个人进度、划线与书架严格隔离。</p>
               </div>
               <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setNewUserOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)]"
-                >
+                <button type="button" onClick={() => setNewUserOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)]">
                   <UserPlus className="h-3.5 w-3.5" /> 直接创建
                 </button>
-                <button
-                  type="button"
-                  onClick={() => createInviteMut.mutate()}
-                  disabled={createInviteMut.isPending}
-                  className="lecto-btn-ink inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition hover:opacity-90"
-                >
+                <button type="button" onClick={() => createInviteMut.mutate()} disabled={createInviteMut.isPending} className="lecto-btn-ink inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition hover:opacity-90">
                   ＋ 生成一次性邀请链接
                 </button>
               </div>
@@ -287,21 +210,14 @@ export function AdminPage() {
             {inviteUrl && (
               <div className="mb-4 flex items-center justify-between gap-2 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-[12.5px]">
                 <code className="truncate">{inviteUrl}</code>
-                <button
-                  type="button"
-                  onClick={() => { navigator.clipboard?.writeText(inviteUrl).catch(() => {}); pushToast('邀请链接已复制'); }}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-[#FFFBF7]"
-                >
+                <button type="button" onClick={() => { copyInvite(inviteUrl); pushToast('邀请链接已复制'); }} className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-[#FFFBF7]">
                   <Copy className="h-3 w-3" /> 复制
                 </button>
               </div>
             )}
 
             {newUserOpen && (
-              <form
-                onSubmit={(e) => { e.preventDefault(); createUserMut.mutate(); }}
-                className="mb-4 grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 sm:grid-cols-3"
-              >
+              <form onSubmit={(e) => { e.preventDefault(); createUserMut.mutate(); }} className="mb-4 grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 sm:grid-cols-3">
                 <input required value={newUser.username} onChange={(e) => setNewUser((u) => ({ ...u, username: e.target.value }))} placeholder="用户名（字母/数字）" className="lecto-input py-1.5" />
                 <input required value={newUser.display_name} onChange={(e) => setNewUser((u) => ({ ...u, display_name: e.target.value }))} placeholder="显示名称" className="lecto-input py-1.5" />
                 <input required type="password" minLength={6} value={newUser.password} onChange={(e) => setNewUser((u) => ({ ...u, password: e.target.value }))} placeholder="初始密码（≥6位）" className="lecto-input py-1.5" />
@@ -321,16 +237,10 @@ export function AdminPage() {
                       <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">{u.role}</span>
                       {!u.is_active && <span className="rounded-full bg-[var(--danger-soft)] px-2 py-0.5 text-[11px] text-[var(--danger)]">已停用</span>}
                     </div>
-                    <div className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
-                      @{u.username} · 加入于 {new Date(u.created_at).toLocaleDateString()}
-                    </div>
+                    <div className="mt-0.5 text-[12px] text-[var(--ink-muted)]">@{u.username} · 加入于 {new Date(u.created_at).toLocaleDateString()}</div>
                   </div>
                   {u.role !== 'admin' && (
-                    <button
-                      type="button"
-                      onClick={() => toggleUserActiveMut.mutate({ id: u.id, is_active: !u.is_active })}
-                      className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-[12px] hover:bg-[var(--bg-subtle)]"
-                    >
+                    <button type="button" onClick={() => toggleUserActiveMut.mutate({ id: u.id, is_active: !u.is_active })} className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-[12px] hover:bg-[var(--bg-subtle)]">
                       {u.is_active ? '停用账号' : '重新启用'}
                     </button>
                   )}
@@ -347,9 +257,7 @@ export function AdminPage() {
         title="编辑书籍元数据与封面"
         footer={
           <>
-            <button type="button" onClick={() => setEditBookId(null)} className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] hover:bg-[var(--bg-subtle)]">
-              取消
-            </button>
+            <button type="button" onClick={() => setEditBookId(null)} className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] hover:bg-[var(--bg-subtle)]">取消</button>
             <button type="button" disabled={saveMetaMut.isPending} onClick={() => saveMetaMut.mutate()} className="lecto-btn-ink rounded-md px-4 py-1.5 text-[12.5px] font-medium hover:opacity-90">
               {saveMetaMut.isPending ? '保存中…' : '保存元数据'}
             </button>
@@ -373,45 +281,22 @@ export function AdminPage() {
                   className="hidden"
                   onChange={(e) => { const f = e.target.files?.[0]; if (f) replaceCoverMut.mutate(f); e.target.value = ''; }}
                 />
-                <button
-                  type="button"
-                  onClick={() => coverInputRef.current?.click()}
-                  disabled={replaceCoverMut.isPending}
-                  className="mt-2 inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium hover:bg-[var(--bg-subtle)]"
-                >
+                <button type="button" onClick={() => coverInputRef.current?.click()} disabled={replaceCoverMut.isPending} className="mt-2 inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium hover:bg-[var(--bg-subtle)]">
                   <ImagePlus className="h-3.5 w-3.5" /> {replaceCoverMut.isPending ? '上传中…' : '替换封面图'}
                 </button>
               </div>
             </div>
 
-            <div>
-              <label className="lecto-label">书名</label>
-              <input value={meta.title} onChange={(e) => setMeta((m) => ({ ...m, title: e.target.value }))} className="lecto-input py-1.5" />
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label className="lecto-label">作者</label>
-                <input value={meta.authors} onChange={(e) => setMeta((m) => ({ ...m, authors: e.target.value }))} className="lecto-input py-1.5" />
+            {META_ROWS.map(({ cols, fields }) => (
+              <div key={fields[0][0]} className={cols}>
+                {fields.map(([key, label, span, placeholder]) => (
+                  <div key={key} className={span}>
+                    <label className="lecto-label">{label}</label>
+                    <input value={meta[key]} onChange={(e) => setMeta((m) => ({ ...m, [key]: e.target.value }))} placeholder={placeholder} className="lecto-input py-1.5" />
+                  </div>
+                ))}
               </div>
-              <div>
-                <label className="lecto-label">语言码</label>
-                <input value={meta.language} onChange={(e) => setMeta((m) => ({ ...m, language: e.target.value }))} placeholder="en / zh-CN" className="lecto-input py-1.5" />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="lecto-label">出版社</label>
-                <input value={meta.publisher} onChange={(e) => setMeta((m) => ({ ...m, publisher: e.target.value }))} className="lecto-input py-1.5" />
-              </div>
-              <div>
-                <label className="lecto-label">ISBN</label>
-                <input value={meta.isbn} onChange={(e) => setMeta((m) => ({ ...m, isbn: e.target.value }))} className="lecto-input py-1.5" />
-              </div>
-            </div>
-            <div>
-              <label className="lecto-label">标签（逗号分隔）</label>
-              <input value={meta.tags} onChange={(e) => setMeta((m) => ({ ...m, tags: e.target.value }))} placeholder="科幻, 精读" className="lecto-input py-1.5" />
-            </div>
+            ))}
             <div>
               <label className="lecto-label">简介</label>
               <textarea rows={3} value={meta.description} onChange={(e) => setMeta((m) => ({ ...m, description: e.target.value }))} className="lecto-input py-1.5" />
@@ -428,15 +313,8 @@ export function AdminPage() {
         maxWidth="max-w-[410px]"
         footer={
           <>
-            <button type="button" onClick={() => setDeleteBookTarget(null)} className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px]">
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={deleteBookMut.isPending}
-              onClick={() => deleteBookTarget && deleteBookMut.mutate(deleteBookTarget.id)}
-              className="rounded-md bg-[var(--danger)] px-3.5 py-1.5 text-[12.5px] font-medium text-white"
-            >
+            <button type="button" onClick={() => setDeleteBookTarget(null)} className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px]">取消</button>
+            <button type="button" disabled={deleteBookMut.isPending} onClick={() => deleteBookTarget && deleteBookMut.mutate(deleteBookTarget.id)} className="rounded-md bg-[var(--danger)] px-3.5 py-1.5 text-[12.5px] font-medium text-white">
               {deleteBookMut.isPending ? '删除中…' : '确认永久删除'}
             </button>
           </>

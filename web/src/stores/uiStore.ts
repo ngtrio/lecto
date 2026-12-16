@@ -3,7 +3,7 @@ import { create } from 'zustand';
 export interface ToastItem {
   id: string;
   message: string;
-  tone?: 'default' | 'error' | 'success';
+  tone: 'default' | 'error' | 'success';
 }
 
 interface UiState {
@@ -15,7 +15,7 @@ interface UiState {
 }
 
 const initialTheme = (): 'light' | 'dark' =>
-  typeof window !== 'undefined' && window.localStorage.getItem('lecto-theme') === 'dark' ? 'dark' : 'light';
+  localStorage?.getItem?.('lecto-theme') === 'dark' ? 'dark' : 'light';
 
 export const useUiStore = create<UiState>((set) => ({
   theme: initialTheme(),
@@ -23,7 +23,7 @@ export const useUiStore = create<UiState>((set) => ({
   toggleTheme: () =>
     set((s) => {
       const next = s.theme === 'light' ? 'dark' : 'light';
-      if (typeof window !== 'undefined') window.localStorage.setItem('lecto-theme', next);
+      localStorage?.setItem?.('lecto-theme', next);
       return { theme: next };
     }),
   pushToast: (message, tone = 'default') => {

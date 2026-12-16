@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
 const PALETTES = [
   { bg: 'linear-gradient(155deg, #2D3E40 0%, #1B2729 100%)', light: false },
@@ -9,38 +9,38 @@ const PALETTES = [
   { bg: 'linear-gradient(160deg, #9A7B63 0%, #6A5240 100%)', light: false },
 ];
 
-function hashIndex(seed: string): number {
-  let h = 0;
-  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
-  return h % PALETTES.length;
-}
-
-interface BookCoverProps {
+export function BookCover({
+  bookId,
+  title,
+  authors,
+  language,
+  coverUrl,
+  compact = false,
+}: {
   bookId: string;
   title: string;
   authors: string;
   language?: string;
   coverUrl?: string | null;
   compact?: boolean;
-  className?: string;
-}
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
-export function BookCover({ bookId, title, authors, language, coverUrl, compact = false, className = '' }: BookCoverProps) {
-  const [imgError, setImgError] = useState(false);
-  useEffect(() => { setImgError(false); }, [coverUrl]);
-
-  if (coverUrl && !imgError) {
+  if (coverUrl && failedUrl !== coverUrl) {
     return (
-      <div className={`relative h-full w-full overflow-hidden bg-[var(--bg-subtle)] ${className}`}>
-        <img src={coverUrl} alt={title} loading="lazy" onError={() => setImgError(true)} className="h-full w-full object-cover" />
+      <div className="relative h-full w-full overflow-hidden bg-[var(--bg-subtle)]">
+        <img src={coverUrl} alt={title} loading="lazy" onError={() => setFailedUrl(coverUrl)} className="h-full w-full object-cover" />
       </div>
     );
   }
 
-  const palette = PALETTES[hashIndex(bookId || title)];
+  let h = 0;
+  for (let i = 0; i < bookId.length; i++) h = (h * 31 + bookId.charCodeAt(i)) >>> 0;
+  const palette = PALETTES[h % PALETTES.length];
+
   return (
     <div
-      className={`relative flex h-full w-full select-none flex-col justify-between overflow-hidden ${compact ? 'p-1.5' : 'p-3.5'} ${className}`}
+      className={`relative flex h-full w-full select-none flex-col justify-between overflow-hidden ${compact ? 'p-1.5' : 'p-3.5'}`}
       style={{ background: palette.bg, color: palette.light ? '#24201B' : '#FAF8F4' }}
     >
       <div

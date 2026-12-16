@@ -1,305 +1,154 @@
-use std::io::{Cursor, Write};
-use std::sync::Arc;
+mod common;
 
-use axum::body::Body;
-use axum::http::header::{CONTENT_TYPE, COOKIE, RANGE, SET_COOKIE};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use http_body_util::BodyExt;
-use lecto_backend::build_router;
-use lecto_backend::config::AppConfig;
-use lecto_backend::db::init_db;
-use lecto_backend::state::AppState;
-use lecto_backend::storage::{BlobKind, LocalFsStore};
-use serde_json::{json, Value};
-use tower::ServiceExt;
-use zip::write::SimpleFileOptions;
-use zip::ZipWriter;
+use lecto_backend::storage::BlobKind;
+use serde_json::json;
 
-fn build_sample_epub(title: &str, author: &str, opf_lang: &str, body_p1: &str, body_p2: &str) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut zip = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-
-        zip.start_file("mimetype", opts).unwrap();
-        zip.write_all(b"application/epub+zip").unwrap();
-
-        zip.start_file("META-INF/container.xml", opts).unwrap();
-        zip.write_all(
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-              <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
-            </container>"#,
-        )
-        .unwrap();
-
-        let opf = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
-              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-                <dc:title>{title}</dc:title>
-                <dc:creator>{author}</dc:creator>
-                <dc:language>{opf_lang}</dc:language>
-                <dc:publisher>Lecto Test Press</dc:publisher>
-                <dc:description>A test book for integration testing.</dc:description>
-              </metadata>
-              <manifest>
-                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-                <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
-                <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>
-                <item id="ch1" href="text/ch01.xhtml" media-type="application/xhtml+xml"/>
-              </manifest>
-              <spine><itemref idref="cover-page"/><itemref idref="ch1"/></spine>
-            </package>"#
-        );
-        zip.start_file("OEBPS/content.opf", opts).unwrap();
-        zip.write_all(opf.as_bytes()).unwrap();
-
-        zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
-        zip.write_all(
-            br#"<?xml version="1.0" encoding="utf-8"?>
-            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-              <body><nav epub:type="toc"><ol>
-                <li><a href="cover.xhtml">Cover</a></li>
-                <li><a href="text/ch01.xhtml">Chapter 1: Opening</a></li>
-              </ol></nav></body>
-            </html>"#,
-        )
-        .unwrap();
-
-        zip.start_file("OEBPS/images/cover.png", opts).unwrap();
-        zip.write_all(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R']).unwrap();
-
-        zip.start_file("OEBPS/cover.xhtml", opts).unwrap();
-        zip.write_all(
-            br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-              <body epub:type="cover"><img src="images/cover.png" alt="cover"/></body>
-            </html>"#,
-        )
-        .unwrap();
-
-        let ch1 = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-            <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>{body_p1}</p><p>{body_p2}</p></body></html>"#
-        );
-        zip.start_file("OEBPS/text/ch01.xhtml", opts).unwrap();
-        zip.write_all(ch1.as_bytes()).unwrap();
-        zip.finish().unwrap();
-    }
-    cursor.into_inner()
-}
-
-fn build_multipart_body(boundary: &str, field_name: &str, filename: &str, content_type: &str, data: &[u8]) -> Vec<u8> {
-    let mut body = Vec::new();
-    write!(body, "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n").unwrap();
-    body.extend_from_slice(data);
-    write!(body, "\r\n--{boundary}--\r\n").unwrap();
-    body
-}
-
-async fn read_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
-fn extract_session_cookie(resp: &axum::response::Response) -> String {
-    resp.headers()
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|s| s.starts_with("lecto_session="))
-        .expect("expected lecto_session Set-Cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string()
-}
+use common::{build_multi_chapter_epub, extract_session_cookie, read_json, read_text, AppClient};
 
 #[tokio::test]
-async fn m1_end_to_end_auth_admin_upload_preflight_and_library_isolation() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = init_db("sqlite::memory:").await.unwrap();
-    let storage = Arc::new(LocalFsStore::new(tmp.path()));
-    let config = AppConfig::for_test(tmp.path().to_path_buf(), "sqlite::memory:".into());
-    let app = build_router(AppState::new(db, storage.clone(), config));
+async fn m1_end_to_end_auth_admin_upload_cover_cleanup_and_library_isolation() {
+    let c = AppClient::new().await;
 
     // 1. Fresh boot -> embedded SPA & needs_setup = true
-    let resp = app.clone().oneshot(Request::get("/admin").body(Body::empty()).unwrap()).await.unwrap();
+    let resp = c.req(Method::GET, "/admin", "", None).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let spa_html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(spa_html.contains("<div id=\"root\">"));
+    assert!(read_text(resp).await.contains("<div id=\"root\">"));
 
-    let resp = app.clone().oneshot(Request::get("/api/v1/auth/status").body(Body::empty()).unwrap()).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(read_json(resp).await["needs_setup"], true);
+    let status = read_json(c.req(Method::GET, "/api/v1/auth/status", "", None).await).await;
+    assert_eq!(status["needs_setup"], true);
 
     // 2. Setup first admin; repeat setup must fail 403
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/auth/setup")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"username":"alex","display_name":"Alex","password":"password123"}).to_string())).unwrap(),
-        )
-        .await.unwrap();
+    let resp = c
+        .req(Method::POST, "/api/v1/auth/setup", "", Some(json!({"username":"alex","display_name":"Alex","password":"password123"})))
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let admin_cookie = extract_session_cookie(&resp);
     assert_eq!(read_json(resp).await["role"], "admin");
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/auth/setup")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"username":"evil","display_name":"Evil","password":"password123"}).to_string())).unwrap(),
-        )
-        .await.unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let repeat = c
+        .req(Method::POST, "/api/v1/auth/setup", "", Some(json!({"username":"evil","display_name":"Evil","password":"password123"})))
+        .await;
+    assert_eq!(repeat.status(), StatusCode::FORBIDDEN);
 
-    // 3. Invite & accept -> member cookie; member forbidden on /admin/users
-    let resp = app
-        .clone()
-        .oneshot(Request::builder().method(Method::POST).uri("/api/v1/admin/invites").header(COOKIE, &admin_cookie).body(Body::empty()).unwrap())
-        .await.unwrap();
-    let inv_token = read_json(resp).await["token"].as_str().unwrap().to_string();
+    // 3. Invite, check & accept -> member cookie; member forbidden on /admin/users
+    let inv = read_json(c.req(Method::POST, "/api/v1/admin/invites", &admin_cookie, None).await).await;
+    let inv_token = inv["token"].as_str().unwrap();
+    assert_eq!(read_json(c.req(Method::GET, &format!("/api/v1/invites/{inv_token}"), "", None).await).await["valid"], true);
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri(format!("/api/v1/invites/{inv_token}/accept"))
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"username":"lin","display_name":"Lin","password":"password456"}).to_string())).unwrap(),
+    let resp = c
+        .req(
+            Method::POST,
+            &format!("/api/v1/invites/{inv_token}/accept"),
+            "",
+            Some(json!({"username":"lin","display_name":"Lin","password":"password456"})),
         )
-        .await.unwrap();
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let member_cookie = extract_session_cookie(&resp);
+    assert_eq!(read_json(c.req(Method::GET, &format!("/api/v1/invites/{inv_token}"), "", None).await).await["valid"], false);
+    assert_eq!(c.req(Method::GET, "/api/v1/admin/users", &member_cookie, None).await.status(), StatusCode::FORBIDDEN);
 
-    let resp = app
-        .clone()
-        .oneshot(Request::get("/api/v1/admin/users").header(COOKIE, &member_cookie).body(Body::empty()).unwrap())
-        .await.unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    // 4. Upload English EPUB & verify preflight + SHA-256 deduplication
-    let en_epub = build_sample_epub(
+    // 4. Upload English EPUB & verify SHA-256 deduplication
+    let en_epub = build_multi_chapter_epub(
         "The Glass Meridian",
         "Clara Vance",
         "en",
-        "Before dawn broke over Solis Basin, the wind carried a faint mineral scent across the stone veranda, as though the desert itself were exhaling centuries of quiet salt.",
-        "Mira rested her palm on the brass railing and watched Master Vaelen align the meridian lens toward the pale northern ridge with deliberate grace.",
+        &[(
+            "text/ch01.xhtml",
+            "Chapter 1: Opening",
+            &[
+                "Before dawn broke over Solis Basin, the wind carried a faint mineral scent across the stone veranda.",
+                "Mira rested her palm on the brass railing and watched Master Vaelen align the meridian lens.",
+            ],
+        )],
     );
-    let boundary = "----LectoTestBoundary";
-    let mp = build_multipart_body(boundary, "files", "meridian.epub", "application/epub+zip", &en_epub);
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
-                .header(COOKIE, &admin_cookie)
-                .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp.clone())).unwrap(),
-        )
-        .await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let up = read_json(resp).await;
+    let up = c.upload_epub(&admin_cookie, "meridian.epub", &en_epub).await;
     assert_eq!(up["results"][0]["duplicate"], false);
     assert_eq!(up["results"][0]["book"]["title"], "The Glass Meridian");
-    assert_eq!(up["results"][0]["book"]["has_cover"], true);
-    assert_eq!(up["results"][0]["preflight"]["detected_language"], "en");
-    assert_eq!(up["results"][0]["preflight"]["same_language"], false);
-    assert_eq!(up["results"][0]["preflight"]["skipped_chapters"], 1);
-    assert_eq!(up["results"][0]["preflight"]["translatable_chapters"], 1);
+    assert!(up["results"][0]["book"]["cover_url"].as_str().is_some());
     let book_id = up["results"][0]["book"]["id"].as_str().unwrap().to_string();
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
-                .header(COOKIE, &admin_cookie)
-                .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp)).unwrap(),
-        )
-        .await.unwrap();
-    let dup = read_json(resp).await;
-    assert_eq!(dup["results"][0]["duplicate"], true);
-    assert_eq!(dup["results"][0]["book"]["id"], book_id);
+    let dup = c.upload_epub(&admin_cookie, "meridian.epub", &en_epub).await;
+    assert_eq!((&dup["results"][0]["duplicate"], &dup["results"][0]["book"]["id"]), (&json!(true), &json!(book_id)));
 
-    // 5. Upload Chinese EPUB with wrong OPF lang="en" -> whatlang detects zh
-    let zh_epub = build_sample_epub(
-        "冬日旅人笔记", "林清远", "en",
-        "清晨六点半的古道最安静，青石板上还浮着昨夜山岚凝成的一层薄润，每一步都能听见溪水在竹林深处转弯的声响。",
-        "窗外雪落无声，案头台灯将旧地图照得一片暖黄，茶壶里的热水正轻轻冒着白气，让人只想安安静静地读完这一卷。",
+    // 5. Upload Chinese EPUB with wrong OPF lang="en" -> workbench preflight detects zh same_language
+    let zh_epub = build_multi_chapter_epub(
+        "冬日旅人笔记",
+        "林清远",
+        "en",
+        &[(
+            "text/ch01.xhtml",
+            "第一章",
+            &[
+                "清晨六点半的古道最安静，青石板上还浮着昨夜山岚凝成的一层薄润，每一步都能听见溪水在竹林深处转弯的声响。",
+                "窗外雪落无声，案头台灯将旧地图照得一片暖黄，茶壶里的热水正轻轻冒着白气，让人只想安安静静地读完这一卷。",
+            ],
+        )],
     );
-    let mp_zh = build_multipart_body(boundary, "files", "winter_notes.epub", "application/epub+zip", &zh_epub);
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/admin/books/upload")
-                .header(COOKIE, &admin_cookie)
-                .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-                .body(Body::from(mp_zh)).unwrap(),
-        )
-        .await.unwrap();
-    let up_zh = read_json(resp).await;
-    assert_eq!(up_zh["results"][0]["preflight"]["detected_language"], "zh");
-    assert_eq!(up_zh["results"][0]["preflight"]["same_language"], true);
-    assert_eq!(up_zh["results"][0]["preflight"]["estimated_tokens_min"], 0);
+    let up_zh = c.upload_epub(&admin_cookie, "winter_notes.epub", &zh_epub).await;
     let zh_book_id = up_zh["results"][0]["book"]["id"].as_str().unwrap().to_string();
+    let wb_zh = read_json(c.req(Method::GET, &format!("/api/v1/admin/books/{zh_book_id}/translation-workbench"), &admin_cookie, None).await).await;
+    assert_eq!(wb_zh["same_language"], true);
 
-    // 6. Metadata/tags update & Range request
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::PATCH).uri(format!("/api/v1/admin/books/{book_id}"))
-                .header(COOKIE, &admin_cookie).header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"tags": ["sci-fi", "精读"]}).to_string())).unwrap(),
-        )
-        .await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // 6. listBooks returns all books by default (no pagination fields) and honors optional limit
+    let all_books = read_json(c.req(Method::GET, "/api/v1/books", &member_cookie, None).await).await;
+    assert_eq!(all_books["items"].as_array().unwrap().len(), 2);
+    assert!(all_books.get("page").is_none() && all_books.get("total").is_none());
+    let limited = read_json(c.req(Method::GET, "/api/v1/books?limit=1", &member_cookie, None).await).await;
+    assert_eq!(limited["items"].as_array().unwrap().len(), 1);
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/api/v1/books/{book_id}/file"))
-                .header(COOKIE, &member_cookie).header(RANGE, "bytes=0-19").body(Body::empty()).unwrap(),
-        )
-        .await.unwrap();
-    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().len(), 20);
+    // 7. Metadata update, cover replacement deletes old cover blob, and plain EPUB file download
+    let patched = read_json(
+        c.req(Method::PATCH, &format!("/api/v1/admin/books/{book_id}"), &admin_cookie, Some(json!({"publisher": "Solis Press"}))).await,
+    )
+    .await;
+    assert_eq!(patched["id"], book_id);
+    let old_cover: String = sqlx::query_scalar("SELECT cover_hash FROM books WHERE id = ?")
+        .bind(&book_id)
+        .fetch_one(&c.state.db)
+        .await
+        .unwrap();
+    assert!(c.state.storage.path(BlobKind::Cover, &old_cover).exists());
 
-    // 7. Per-user shelf & reading state isolation
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder().method(Method::POST).uri("/api/v1/shelves")
-                .header(COOKIE, &member_cookie).header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"name": "Lin's Night Reads"}).to_string())).unwrap(),
-        )
-        .await.unwrap();
-    let shelf_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+    let new_cover_bytes = b"\x89PNG\r\n\x1a\nreplaced-cover-payload";
+    let rep = c
+        .multipart(Method::PUT, &format!("/api/v1/admin/books/{book_id}/cover"), &admin_cookie, ("file", "new.png", "image/png"), new_cover_bytes)
+        .await;
+    assert_eq!(rep.status(), StatusCode::OK);
+    // Old cover is still referenced by zh_book_id (same sample PNG), so test replacing zh_book_id too or verify refcount drops to 0 on delete!
+    let rep_zh = c
+        .multipart(Method::PUT, &format!("/api/v1/admin/books/{zh_book_id}/cover"), &admin_cookie, ("file", "new2.png", "image/png"), b"\x89PNG\r\n\x1a\nsecond-cover")
+        .await;
+    assert_eq!(rep_zh.status(), StatusCode::OK);
+    assert!(!c.state.storage.path(BlobKind::Cover, &old_cover).exists(), "unreferenced old cover blob must be deleted");
 
+    let dl = c.req(Method::GET, &format!("/api/v1/books/{book_id}/file"), &member_cookie, None).await;
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.into_body().collect().await.unwrap().to_bytes().as_ref(), en_epub.as_slice());
+
+    // 8. Per-user reading state isolation
     assert_eq!(
-        app.clone().oneshot(Request::builder().method(Method::PUT).uri(format!("/api/v1/shelves/{shelf_id}/books/{book_id}")).header(COOKIE, &member_cookie).body(Body::empty()).unwrap()).await.unwrap().status(),
+        c.req(Method::PUT, &format!("/api/v1/books/{book_id}/state"), &member_cookie, Some(json!({"status": "reading", "total_progression": 0.42}))).await.status(),
         StatusCode::OK
     );
-    assert_eq!(
-        app.clone().oneshot(Request::builder().method(Method::PUT).uri(format!("/api/v1/books/{book_id}/state")).header(COOKIE, &member_cookie).header(CONTENT_TYPE, "application/json").body(Body::from(json!({"status": "reading", "total_progression": 0.42}).to_string())).unwrap()).await.unwrap().status(),
-        StatusCode::OK
-    );
 
-    let admin_view = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap()).await;
+    let admin_view = read_json(c.req(Method::GET, &format!("/api/v1/books/{book_id}"), &admin_cookie, None).await).await;
     assert_eq!(admin_view["state"]["status"], "unread");
-    assert_eq!(admin_view["shelf_ids"].as_array().unwrap().len(), 0);
 
-    let member_view = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{book_id}")).header(COOKIE, &member_cookie).body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(member_view["state"]["status"], "reading");
-    assert_eq!(member_view["shelf_ids"][0], shelf_id);
+    let member_view = read_json(c.req(Method::GET, &format!("/api/v1/books/{book_id}"), &member_cookie, None).await).await;
+    assert_eq!((&member_view["state"]["status"], &member_view["state"]["total_progression"]), (&json!("reading"), &json!(0.42)));
 
-    // 8. Delete Chinese book & verify real LocalFsStore blob removed
-    let zh_sha = read_json(app.clone().oneshot(Request::get(format!("/api/v1/books/{zh_book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap()).await["sha256"].as_str().unwrap().to_string();
-    assert!(storage.exists(BlobKind::Book, &format!("{zh_sha}.epub")).await.unwrap());
-    assert_eq!(
-        app.clone().oneshot(Request::builder().method(Method::DELETE).uri(format!("/api/v1/admin/books/{zh_book_id}")).header(COOKIE, &admin_cookie).body(Body::empty()).unwrap()).await.unwrap().status(),
-        StatusCode::OK
-    );
-    assert!(!storage.exists(BlobKind::Book, &format!("{zh_sha}.epub")).await.unwrap());
+    // 9. Delete Chinese book & verify LocalFsStore book + cover blobs removed
+    let (zh_sha, zh_cover): (String, String) = sqlx::query_as("SELECT sha256, cover_hash FROM books WHERE id = ?")
+        .bind(&zh_book_id)
+        .fetch_one(&c.state.db)
+        .await
+        .unwrap();
+    let blob_path = c.state.storage.path(BlobKind::Book, &format!("{zh_sha}.epub"));
+    let cover_path = c.state.storage.path(BlobKind::Cover, &zh_cover);
+    assert!(blob_path.exists() && cover_path.exists());
+    assert_eq!(c.req(Method::DELETE, &format!("/api/v1/admin/books/{zh_book_id}"), &admin_cookie, None).await.status(), StatusCode::OK);
+    assert!(!blob_path.exists() && !cover_path.exists());
 }

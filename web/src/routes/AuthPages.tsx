@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { BrandMark, useToastMutation } from '@/components/shared';
@@ -24,20 +24,18 @@ function AuthCardShell({ title, subtitle, children }: { title: string; subtitle:
 }
 
 function CredentialsForm({
-  includeDisplayName,
+  register,
   initialUsername = '',
   initialDisplayName = '',
-  minPasswordLength,
   passwordPlaceholder,
   submitLabel,
   pendingLabel,
   successMessage,
   onSubmit,
 }: {
-  includeDisplayName?: boolean;
+  register?: boolean;
   initialUsername?: string;
   initialDisplayName?: string;
-  minPasswordLength?: number;
   passwordPlaceholder?: string;
   submitLabel: string;
   pendingLabel: string;
@@ -56,34 +54,21 @@ function CredentialsForm({
     onSuccess: () => navigate({ to: '/' }),
   });
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    mut.mutate();
-  };
-
   return (
-    <form onSubmit={handleSubmit} className="space-y-3.5">
+    <form onSubmit={(e) => { e.preventDefault(); mut.mutate(); }} className="space-y-3.5">
       <div>
         <label className="lecto-label">用户名</label>
         <input required autoFocus={!initialUsername} value={username} onChange={(e) => setUsername(e.target.value)} className="lecto-input" />
       </div>
-      {includeDisplayName && (
+      {register && (
         <div>
           <label className="lecto-label">显示名称</label>
           <input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="lecto-input" />
         </div>
       )}
       <div>
-        <label className="lecto-label">{minPasswordLength ? `密码（至少 ${minPasswordLength} 位）` : '密码'}</label>
-        <input
-          required
-          type="password"
-          minLength={minPasswordLength}
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder={passwordPlaceholder}
-          className="lecto-input"
-        />
+        <label className="lecto-label">{register ? '密码（至少 6 位）' : '密码'}</label>
+        <input required type="password" minLength={register ? 6 : undefined} value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordPlaceholder} className="lecto-input" />
       </div>
       <button type="submit" disabled={mut.isPending} className="lecto-btn-ink mt-2 w-full rounded-md py-2.5 text-[13.5px] font-medium transition hover:opacity-90 disabled:opacity-50">
         {mut.isPending ? pendingLabel : submitLabel}
@@ -94,20 +79,16 @@ function CredentialsForm({
 
 export function SetupPage() {
   return (
-    <AuthCardShell
-      title="欢迎启用 Lecto"
-      subtitle="检测到首次启动。请先创建首位管理员账号，随后可在管理后台上传 EPUB 书籍与邀请家庭成员。"
-    >
+    <AuthCardShell title="欢迎启用 Lecto" subtitle="检测到首次启动。请先创建首位管理员账号，随后可在管理后台上传 EPUB 书籍与邀请家庭成员。">
       <CredentialsForm
-        includeDisplayName
+        register
         initialUsername="admin"
         initialDisplayName="管理员"
-        minPasswordLength={6}
         passwordPlaceholder="设置强密码"
         submitLabel="创建管理员并进入书库"
         pendingLabel="正在创建…"
         successMessage="管理员账号已初始化，欢迎来到 Lecto！"
-        onSubmit={(v) => api.setupAdmin(v)}
+        onSubmit={api.setupAdmin}
       />
     </AuthCardShell>
   );
@@ -142,11 +123,7 @@ export function InviteAcceptPage() {
   if (!invite?.valid) {
     return (
       <AuthCardShell title="邀请链接已失效" subtitle="该一次性邀请链接已被使用或已过期，请联系管理员重新生成。">
-        <button
-          type="button"
-          onClick={() => navigate({ to: '/login' })}
-          className="w-full rounded-md border border-[var(--border-hairline)] py-2 text-[13px] font-medium hover:bg-[var(--bg-subtle)]"
-        >
+        <button type="button" onClick={() => navigate({ to: '/login' })} className="w-full rounded-md border border-[var(--border-hairline)] py-2 text-[13px] font-medium hover:bg-[var(--bg-subtle)]">
           返回登录页
         </button>
       </AuthCardShell>
@@ -154,13 +131,9 @@ export function InviteAcceptPage() {
   }
 
   return (
-    <AuthCardShell
-      title="接受家庭书库邀请"
-      subtitle="创建你的专属账号：共享全站书籍与译文缓存，阅读进度、划线与书架完全独立。"
-    >
+    <AuthCardShell title="接受家庭书库邀请" subtitle="创建你的专属账号：共享全站书籍与译文缓存，阅读进度、划线与书架完全独立。">
       <CredentialsForm
-        includeDisplayName
-        minPasswordLength={6}
+        register
         submitLabel="创建账号并进入书库"
         pendingLabel="注册中…"
         successMessage="账号已创建并登录，欢迎加入书库！"

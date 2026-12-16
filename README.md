@@ -2,7 +2,7 @@
 
 **Lecto** 是一款自用优先、面向开源社区打磨的**单容器轻量自托管 EPUB 电子书管理与英文双语精读服务**。
 
-前端（Vite + React + `foliate-js`）在构建期编译为静态 SPA，经由 `rust-embed` 直接内嵌进 Rust（Axum + `sqlx` SQLite WAL）单二进制可执行文件中：无需 Calibre 依赖、零运维单文件存储、空载内存占用低于 100 MB，适合个人或家庭少量账号长期自托管使用。
+前端（Vite + React + 自研流式 DOM 阅读内核）在构建期编译为静态 SPA，经由 `rust-embed` 直接内嵌进 Rust（Axum + `sqlx` SQLite WAL）单二进制可执行文件中：无需 Calibre 依赖、零运维单文件存储、空载内存占用低于 100 MB，适合个人或家庭少量账号长期自托管使用。
 
 ---
 
@@ -14,13 +14,13 @@
 - **纯只读 EPUB 入库与智能翻译体检**
   - 入库计算 `sha256` 全站去重且绝不改写原始 EPUB 文件，自动解析 OPF 元数据、目录与封面。
   - 毫秒级入库体检：基于正文语种探测自动防呆跳过中文书，自动识别封面/版权/目录/索引等非正文跳过页，并预估待译章节数与 Token 消耗区间。
-- **桌面 & 移动端响应式现代阅读器**
-  - 基于 `foliate-js` 深度封装，支持分页（宽屏自适应双栏/单栏）与连续滚动、4 套温润阅读主题（纸感暖白 / 羊皮护眼 / 青绿柔光 / 深邃墨夜）、3 组中英字体配对、交互式多级目录以及跨设备防抖同步阅读进度（CFI）。
+- **桌面 & 移动端响应式现代精读阅读器**
+  - 采用后端按章流式解析清洗 + 前端自研可控 DOM 阅读内核（零 iframe、首屏秒开、预取下一章），支持单栏精读（逐段双语）、桌面宽屏左右对照双栏、按屏滚页、原位脚注气泡、插图灯箱、4 套温润阅读主题（纸感暖白 / 羊皮护眼 / 青绿柔光 / 深邃墨夜）、3 组中英字体配对、交互式多级目录以及跨设备防抖同步阅读进度。
 - **英文双语精读工作流**
-  - **三模式零跳动秒切**：`original`（纯原文）、`dual`（逐段双语）、`translated`（纯译文）；译文节点经 CFI 过滤器彻底隔离，双语模式下划线切回纯原文位置零偏移。
-  - **共享译文缓存 & 双优先级调度**：同翻译配置下译文全站共享，换设备或换家庭成员零重复调用 LLM；管理后台双栏校对工作台支持按章试翻、断点续翻、暂停/恢复、单段带上下文重翻、失败块重试与限流/欠费保护；阅读器划词释义享有高于后台翻译的实时抢占优先级。
-  - **三态本书术语表**：支持译前自动预提取 `proposed` 候选术语，人工审核为 `confirmed` 或 `locked`（译后机械校验防专有名词漂移）。
-  - **OpenAI-Compatible 接口**：兼容 OpenAI、DeepSeek、Qwen、Gemini 及本地 Ollama 等 `/v1/chat/completions` 接口；支持管理员全局配置与成员个人覆盖，API Key 采用 AES-256-GCM 加密落库。
+  - **三模式零跳动秒切**：`original`（纯原文）、`dual`（逐段/左右对照双语）、`translated`（纯译文）；后端单源打标 `data-lecto-block` 与确定性块偏移锚点，配合原生 `CSS Custom Highlight API` 实现零偏移划线高亮。
+  - **共享译文缓存 & 双优先级调度**：译文全站共享，换模型、换设备或换家庭成员零重复调用 LLM；管理后台翻译工作台支持按章试翻、断点续翻、启停、单段带上下文重翻、失败块重试与限流/欠费保护；阅读器划词释义享有高于后台翻译的实时抢占优先级。
+  - **本书术语表**：支持译前 AI 自动提取候选专名并人工增删改，翻译时自动注入上下文保持全书译名一致。
+  - **OpenAI-Compatible 接口**：兼容 OpenAI、DeepSeek、Qwen、Gemini 及本地 Ollama 等 `/v1/chat/completions` 接口；管理员统一配置全局接口，API Key 采用 AES-256-GCM 加密落库。
 - **多色划线笔记、Obsidian 导出与划词 AI 释义**
   - 支持 5 种语义高亮色与批注、按章节分组定位，以及一键导出带 YAML Frontmatter 的结构化 **Obsidian Markdown** 笔记。
   - 选中英文单词、短语或长难句时，自动携带所在完整句语境流式获取 AI 释义，并可一键存为笔记或加入本书术语表。
@@ -108,7 +108,7 @@ cargo run --bin lecto
 # 运行后端单元测试与集成测试（含 EPUB 块提取 Golden Test 与本地 Mock OpenAI 端到端测试）
 cargo test --workspace
 
-# 运行前端测试（含与后端共享夹具的块提取 Golden Test）
+# 运行前端测试（锚点定位、选区上下文与 SSE 流解析单测）
 pnpm --dir web test
 
 # 编译前端静态包并打入单二进制 release 可执行文件（产物：target/release/lecto）
@@ -127,9 +127,8 @@ lecto/
 │   └── src/                     # schema.sql / db / auth / epub / storage / llm / translation / library / reader / web_assets
 ├── web/                         # Vite + React + TypeScript + TanStack SPA
 │   ├── src/lib/api/             # 精简手写 API 客户端与 SSE 划词释义流
-│   ├── src/lib/foliate-adapter/ # foliate-js 深度封装（双语层注入与 CFI 隔离）
-│   └── vendor/foliate-js/       # 锁定版本的 MIT foliate-js 阅读内核
-├── fixtures/                    # 跨 Rust 与前端共享的 EPUB 块提取 Golden Test 夹具
+│   └── src/lib/reader-engine/   # 自研流式 DOM 阅读内核（左右对照双语、按屏滚页与原生高亮）
+├── fixtures/                    # EPUB 块提取与清洗打标一致性的 Golden Test 夹具
 ├── Dockerfile                   # 三阶段单容器构建（Node -> Rust -> Debian slim）
 └── docker-compose.yml           # 单容器一键部署配置
 ```

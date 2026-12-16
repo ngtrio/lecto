@@ -8,20 +8,10 @@ services:
     restart: unless-stopped
     ports:
       - "8765:8765"
-    environment:
-      LECTO_DATA_DIR: /data
-      LECTO_PORT: "8765"
-      # 可选：显式指定应用密钥，用于 Session 签名与数据库中 AI API Key 的 AES-256-GCM 加密。
-      # 未设置时，首次启动会自动在 /data/.secret_key 生成并持久化 32 字节随机密钥；
-      # 如需跨主机迁移、备份隔离或固定密钥，建议取消注释并填写高熵随机字符串（例如 `openssl rand -hex 32`）：
-      # LECTO_SECRET_KEY: "replace-with-a-long-random-secret"
-      #
-      # 可选：通过 HTTPS 反向代理（Nginx / Caddy / Traefik）对外提供服务时，建议设为 true 以开启 Secure Cookie：
-      # LECTO_COOKIE_SECURE: "true"
-      #
-      # 可选：日志级别过滤（默认 lecto_backend=info,tower_http=info）：
-      # RUST_LOG: "lecto_backend=info,tower_http=info"
+    # Optional overrides (defaults LECTO_DATA_DIR=/data and LECTO_PORT=8765 are set in Dockerfile):
+    # environment:
+    #   LECTO_SECRET_KEY: "replace-with-a-long-random-secret"
+    #   LECTO_COOKIE_SECURE: "true"
+    #   RUST_LOG: "lecto_backend=info,tower_http=info"
     volumes:
-      # 持久化 SQLite WAL 数据库（lecto.db）、自动密钥文件（.secret_key）以及不可变原书/封面（blobs/、covers/）
-      # Linux 宿主机建议先执行 `mkdir -p data`（容器以 UID/GID 1000 非 root 用户 lecto 运行）
       - ./data:/data

@@ -56,6 +56,18 @@ html, body, #root {
 
 .font-editorial { font-family: var(--font-serif); }
 
+/* Reader chrome font roles (tokens set by ReaderPage) */
+.font-r-mono { font-family: var(--r-font-mono); }
+.font-r-display { font-family: var(--r-font-display); }
+.font-r-orig { font-family: var(--r-font-orig); }
+.font-r-tr { font-family: var(--r-font-tr); }
+
+/* Procedural paper fiber grain overlay (inline SVG, no network) */
+.lecto-paper-grain {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23g)' opacity='0.45'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
 @layer components {
   .lecto-input {
     @apply w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)];

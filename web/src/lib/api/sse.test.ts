@@ -1,56 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { consumeSseStream, type SseRawEvent } from './sse';
+import { consumeSseStream } from './sse';
 
-function makeStream(chunks: string[]): ReadableStream<Uint8Array> {
+async function collect(chunks: string[]): Promise<Array<{ event: string; data: string }>> {
   const encoder = new TextEncoder();
-  return new ReadableStream({
+  const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      for (const chunk of chunks) {
-        controller.enqueue(encoder.encode(chunk));
-      }
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
       controller.close();
     },
   });
+  const events: Array<{ event: string; data: string }> = [];
+  await consumeSseStream(stream, (event, data) => events.push({ event, data }));
+  return events;
 }
 
 describe('consumeSseStream', () => {
-  it('parses chunked SSE frames across boundaries and CRLF', async () => {
-    const events: SseRawEvent[] = [];
-    const stream = makeStream([
-      ': heartbeat\r\n\r\nevent: cached_blocks\r\ndata: {"spine_href":"ch1.xhtml",',
-      '"total_blocks":2,"blocks":[]}\r\n\r\nevent: batch_trans',
-      'lated\ndata: {"spine_href":"ch1.xhtml","completed_blocks":1}\n\n',
-      'event: delta\ndata: {"text":"你好"}\n\n',
-      'event: done\ndata: {"spine_href":"ch1.xhtml","total_blocks":2,"completed_blocks":2}\n\n',
+  it('parses frames split across chunk boundaries, CRLF and comments', async () => {
+    const events = await collect([
+      ': heartbeat\r\n\r\nevent: delta\r\ndata: {"text":"你',
+      '好"}\r\n\r\nevent: del',
+      'ta\ndata: {"text":"!"}\n\n',
+      'event: done\ndata: {"full_text":"你好!"}\n\n',
     ]);
 
-    await consumeSseStream(stream, (evt) => events.push(evt));
-
-    expect(events).toHaveLength(4);
-    expect(events[0].event).toBe('cached_blocks');
-    expect(JSON.parse(events[0].data)).toEqual({
-      spine_href: 'ch1.xhtml',
-      total_blocks: 2,
-      blocks: [],
-    });
-    expect(events[1].event).toBe('batch_translated');
-    expect(events[2].event).toBe('delta');
-    expect(events[3].event).toBe('done');
+    expect(events.map((e) => e.event)).toEqual(['delta', 'delta', 'done']);
+    expect(JSON.parse(events[0].data)).toEqual({ text: '你好' });
+    expect(JSON.parse(events[2].data)).toEqual({ full_text: '你好!' });
   });
 
-  it('handles multi-line data and error frames', async () => {
-    const events: SseRawEvent[] = [];
-    const stream = makeStream([
-      'event: error\ndata: {"code":"NO_AI_KEY",\ndata: "message":"missing"}\n\n',
-    ]);
-
-    await consumeSseStream(stream, (evt) => events.push(evt));
+  it('joins multi-line data fields', async () => {
+    const events = await collect(['event: error\ndata: {"code":"UPSTREAM",\ndata: "message":"boom"}\n\n']);
 
     expect(events).toHaveLength(1);
     expect(events[0].event).toBe('error');
-    expect(JSON.parse(events[0].data)).toEqual({
-      code: 'NO_AI_KEY',
-      message: 'missing',
-    });
+    expect(JSON.parse(events[0].data)).toEqual({ code: 'UPSTREAM', message: 'boom' });
   });
 });

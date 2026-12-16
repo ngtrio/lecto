@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -10,6 +11,8 @@ pub struct AppConfig {
     pub secret_key: [u8; 32],
     pub port: u16,
     pub cookie_secure: bool,
+    /// Base back-off between retries of transient LLM failures.
+    pub llm_retry_base_delay: Duration,
 }
 
 impl AppConfig {
@@ -30,11 +33,25 @@ impl AppConfig {
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
             .unwrap_or(false);
 
-        Ok(Self { data_dir, database_url, secret_key, port, cookie_secure })
+        Ok(Self {
+            data_dir,
+            database_url,
+            secret_key,
+            port,
+            cookie_secure,
+            llm_retry_base_delay: Duration::from_millis(400),
+        })
     }
 
-    pub fn for_test(data_dir: PathBuf, database_url: String) -> Self {
-        Self { data_dir, database_url, secret_key: [42u8; 32], port: 0, cookie_secure: false }
+    pub fn for_test(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            database_url: "sqlite::memory:".into(),
+            secret_key: [42u8; 32],
+            port: 0,
+            cookie_secure: false,
+            llm_retry_base_delay: Duration::from_millis(5),
+        }
     }
 }
 
@@ -48,10 +65,10 @@ fn load_or_generate_secret_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
 
     let key_file = data_dir.join(".secret_key");
     if key_file.exists() {
-        let bytes = hex::decode(std::fs::read_to_string(&key_file)?.trim())?;
-        if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
-            return Ok(arr);
-        }
+        // Never regenerate an existing key: every stored AI key is encrypted with it.
+        let invalid = || anyhow::anyhow!("invalid secret key file {} (expected 64 hex chars)", key_file.display());
+        let bytes = hex::decode(std::fs::read_to_string(&key_file)?.trim()).map_err(|_| invalid())?;
+        return <[u8; 32]>::try_from(bytes).map_err(|_| invalid());
     }
 
     let mut arr = [0u8; 32];
@@ -59,4 +76,18 @@ fn load_or_generate_secret_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
     std::fs::write(&key_file, hex::encode(arr))?;
     tracing::warn!(path = %key_file.display(), "LECTO_SECRET_KEY not set; generated persistent secret key file");
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn invalid_secret_key_file_is_a_hard_error_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join(".secret_key");
+        for bad in ["not-hex", "abcd"] {
+            std::fs::write(&key_file, bad).unwrap();
+            assert!(super::load_or_generate_secret_key(dir.path()).is_err());
+            assert_eq!(std::fs::read_to_string(&key_file).unwrap(), bad);
+        }
+    }
 }

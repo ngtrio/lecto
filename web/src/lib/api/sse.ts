@@ -1,34 +1,21 @@
 import { fetchChecked } from './client';
 
-export interface SseRawEvent {
-  event: string;
-  data: string;
-}
-
-export interface SseErrorEvent {
-  code?: string;
-  message: string;
-  retryable?: boolean;
-}
-
 export interface LookupRequest {
   selected_text: string;
   sentence_context: string;
-  book_title?: string;
   chapter_title?: string;
-  target_lang?: string;
 }
 
 export interface LookupHandlers {
-  onDelta?: (evt: { text: string }) => void;
-  onDone?: (evt: { full_text: string; kind: string }) => void;
-  onError?: (evt: SseErrorEvent) => void;
+  onDelta: (evt: { text: string }) => void;
+  onDone: (evt: { full_text: string }) => void;
+  onError: (evt: { code?: string; message: string }) => void;
 }
 
+/** Minimal `text/event-stream` parser: dispatches one callback per complete event. */
 export async function consumeSseStream(
   stream: ReadableStream<Uint8Array>,
-  onEvent: (evt: SseRawEvent) => void,
-  signal?: AbortSignal,
+  onEvent: (event: string, data: string) => void,
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -37,10 +24,8 @@ export async function consumeSseStream(
   let dataLines: string[] = [];
 
   const flush = () => {
-    if (dataLines.length > 0) {
-      onEvent({ event: eventName || 'message', data: dataLines.join('\n') });
-      dataLines = [];
-    }
+    if (dataLines.length > 0) onEvent(eventName, dataLines.join('\n'));
+    dataLines = [];
     eventName = 'message';
   };
 
@@ -56,31 +41,26 @@ export async function consumeSseStream(
     else if (field === 'data') dataLines.push(val);
   };
 
-  try {
-    while (true) {
-      if (signal?.aborted) break;
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        processLine(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      processLine(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
     }
-    buf += decoder.decode();
-    if (buf.length > 0) processLine(buf);
-    flush();
-  } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
   }
+  buf += decoder.decode();
+  if (buf.length > 0) processLine(buf);
+  flush();
 }
 
 export async function streamLookup(
   bookId: string,
   req: LookupRequest,
   handlers: LookupHandlers,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<void> {
   const res = await fetchChecked(`/api/v1/books/${encodeURIComponent(bookId)}/lookup`, {
     method: 'POST',
@@ -90,18 +70,14 @@ export async function streamLookup(
   });
   if (!res.body) throw new Error('浏览器未返回可读 SSE 流');
 
-  await consumeSseStream(
-    res.body,
-    (evt) => {
-      try {
-        const parsed = JSON.parse(evt.data);
-        if (evt.event === 'delta') handlers.onDelta?.(parsed);
-        else if (evt.event === 'done') handlers.onDone?.(parsed);
-        else if (evt.event === 'error') handlers.onError?.(parsed);
-      } catch {
-        if (evt.event === 'error') handlers.onError?.({ message: evt.data });
-      }
-    },
-    signal,
-  );
+  await consumeSseStream(res.body, (event, data) => {
+    try {
+      const parsed = JSON.parse(data);
+      if (event === 'delta') handlers.onDelta(parsed);
+      else if (event === 'done') handlers.onDone(parsed);
+      else if (event === 'error') handlers.onError(parsed);
+    } catch {
+      if (event === 'error') handlers.onError({ message: data });
+    }
+  });
 }
