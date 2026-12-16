@@ -1094,9 +1094,14 @@ export function ReaderPage() {
                     </div>
                   )}
                   <p className="text-[12px] leading-relaxed text-[var(--r-muted)]">
-                    本书术语表：修改后作用于后续翻译批次，仅按需注入命中词条以统一全书译名。
+                    本书术语表：仅按需注入命中词条以统一全书译名。{isAdmin ? '修改后作用于后续翻译批次。' : '仅管理员可修改。'}
                   </p>
-                  <GlossaryEditor bookId={bookId} compact onChanged={() => useReaderStore.setState({ glossaryDirty: true })} />
+                  <GlossaryEditor
+                    bookId={bookId}
+                    compact
+                    readOnly={!isAdmin}
+                    onChanged={isAdmin ? () => useReaderStore.setState({ glossaryDirty: true }) : undefined}
+                  />
                 </div>
               )}
             </div>
@@ -1631,13 +1636,15 @@ function SelectionHudOverlay({
           >
             笔记
           </button>
-          <button
-            type="button"
-            onClick={() => setPanel(panel === 'glossary' ? null : 'glossary')}
-            className={panel === 'glossary' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
-          >
-            术语
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setPanel(panel === 'glossary' ? null : 'glossary')}
+              className={panel === 'glossary' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
+            >
+              术语
+            </button>
+          )}
           <button
             type="button"
             onClick={() => { copyText(selection.quotedText, '已复制选中原文'); onClose(); }}
@@ -1694,9 +1701,11 @@ function SelectionHudOverlay({
               <button type="button" onClick={() => onSaveNote(aiText)} className="bg-[var(--r-accent)] px-3 py-1 font-medium text-[var(--r-accent-contrast)]">
                 存为文内笔记
               </button>
-              <button type="button" onClick={() => setPanel('glossary')} className="border border-[var(--r-hairline-strong)] px-2.5 py-1 text-[var(--r-ink)] hover:border-[var(--r-accent)]">
-                加入术语表
-              </button>
+              {isAdmin && (
+                <button type="button" onClick={() => setPanel('glossary')} className="border border-[var(--r-hairline-strong)] px-2.5 py-1 text-[var(--r-ink)] hover:border-[var(--r-accent)]">
+                  加入术语表
+                </button>
+              )}
               <button type="button" onClick={() => copyText(aiText, '已复制 AI 释义')} className="ml-auto text-[var(--r-muted)] hover:text-[var(--r-ink)]">
                 复制释义
               </button>
@@ -1731,7 +1740,7 @@ function SelectionHudOverlay({
         </div>
       )}
 
-      {panel === 'glossary' && (
+      {isAdmin && panel === 'glossary' && (
         <div className="space-y-2.5 border-t border-[var(--r-hairline)] p-4 select-text">
           <div className="font-r-mono text-[11px] tracking-[0.1em] text-[var(--r-muted)] uppercase">REGISTER GLOSSARY TERM</div>
           <input

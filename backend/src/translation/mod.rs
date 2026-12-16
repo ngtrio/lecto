@@ -967,7 +967,7 @@ pub async fn list_glossary(State(state): State<AppState>, AuthUser(_): AuthUser,
 
 pub async fn create_glossary_entry(
     State(state): State<AppState>,
-    AuthUser(_): AuthUser,
+    AdminUser(_): AdminUser,
     Path(book_id): Path<String>,
     Json(req): Json<CreateGlossaryRequest>,
 ) -> AppResult<Json<GlossaryEntryDto>> {
@@ -987,7 +987,7 @@ pub async fn create_glossary_entry(
 
 pub async fn update_glossary_entry(
     State(state): State<AppState>,
-    AuthUser(_): AuthUser,
+    AdminUser(_): AdminUser,
     Path((book_id, entry_id)): Path<(String, String)>,
     Json(req): Json<UpdateGlossaryRequest>,
 ) -> AppResult<Json<GlossaryEntryDto>> {
@@ -1018,7 +1018,7 @@ pub async fn update_glossary_entry(
 
 pub async fn delete_glossary_entry(
     State(state): State<AppState>,
-    AuthUser(_): AuthUser,
+    AdminUser(_): AdminUser,
     Path((book_id, entry_id)): Path<(String, String)>,
 ) -> AppResult<Json<OkResponse>> {
     let res = sqlx::query("DELETE FROM book_glossaries WHERE id = ? AND book_id = ?")

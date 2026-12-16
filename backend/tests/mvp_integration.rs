@@ -370,6 +370,13 @@ async fn m3_glossary_extraction_bisection_and_streaming_lookup() {
     assert_eq!(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/glossary/extract"), &h.member_cookie, None).await.status(), StatusCode::FORBIDDEN);
     let terms = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/glossary/extract"), &h.admin_cookie, None).await).await;
     let solis_id = terms.as_array().unwrap().iter().find(|t| t["source_term"] == "Solis Basin").unwrap()["id"].as_str().unwrap().to_string();
+
+    // Members can read glossary, but create/update/delete are admin-only.
+    assert_eq!(h.req(Method::GET, &format!("/api/v1/books/{book_id}/glossary"), &h.member_cookie, None).await.status(), StatusCode::OK);
+    assert_eq!(h.req(Method::POST, &format!("/api/v1/books/{book_id}/glossary"), &h.member_cookie, Some(json!({"source_term": "Ridge", "target_term": "山脊"}))).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(h.req(Method::PATCH, &format!("/api/v1/books/{book_id}/glossary/{solis_id}"), &h.member_cookie, Some(json!({"target_term": "篡改"}))).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(h.req(Method::DELETE, &format!("/api/v1/books/{book_id}/glossary/{solis_id}"), &h.member_cookie, None).await.status(), StatusCode::FORBIDDEN);
+
     assert_eq!(
         read_json(h.req(Method::PATCH, &format!("/api/v1/books/{book_id}/glossary/{solis_id}"), &h.admin_cookie, Some(json!({"target_term": "索利斯盆地"}))).await).await["target_term"],
         "索利斯盆地"

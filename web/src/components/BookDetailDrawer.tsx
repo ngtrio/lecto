@@ -236,9 +236,9 @@ export function BookDetailDrawer({
               {tab === 'glossary' && (
                 <div className="space-y-3">
                   <p className="text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                    本书术语表：仅向命中该词的翻译批次注入参考译名，杜绝长书译名打架。
+                    本书术语表：仅向命中该词的翻译批次注入参考译名，杜绝长书译名打架。{user.role !== 'admin' && '（仅管理员可修改）'}
                   </p>
-                  <GlossaryEditor bookId={book.id} />
+                  <GlossaryEditor bookId={book.id} readOnly={user.role !== 'admin'} />
                 </div>
               )}
             </div>

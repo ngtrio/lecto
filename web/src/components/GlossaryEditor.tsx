@@ -10,12 +10,14 @@ export function GlossaryEditor({
   bookId,
   allowExtract = false,
   aiConfigured = true,
+  readOnly = false,
   onChanged,
   compact = false,
 }: {
   bookId: string;
   allowExtract?: boolean;
   aiConfigured?: boolean;
+  readOnly?: boolean;
   onChanged?: () => void;
   compact?: boolean;
 }) {
@@ -67,7 +69,7 @@ export function GlossaryEditor({
 
   return (
     <div className="space-y-3">
-      {allowExtract && (
+      {!readOnly && allowExtract && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-[12px] text-[var(--ink-secondary)]">共 {terms.length} 条术语</div>
           <button
@@ -81,31 +83,44 @@ export function GlossaryEditor({
         </div>
       )}
 
-      <form
-        onSubmit={(e) => { e.preventDefault(); if (adding.source_term.trim() && adding.target_term.trim()) addMut.mutate(); }}
-        className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
-      >
-        <div className={`grid gap-2 ${compact ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'}`}>
-          <input value={adding.source_term} onChange={(e) => setAdding((a) => ({ ...a, source_term: e.target.value }))} placeholder="英文原词（如 Solis Basin）" className="lecto-input py-1.5 text-[12px]" />
-          <input value={adding.target_term} onChange={(e) => setAdding((a) => ({ ...a, target_term: e.target.value }))} placeholder="规范译名（如 索利斯盆地）" className="lecto-input py-1.5 text-[12px]" />
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <input value={adding.note} onChange={(e) => setAdding((a) => ({ ...a, note: e.target.value }))} placeholder="备注（可选，如人名/地名）" className="lecto-input flex-1 py-1 text-[12px]" />
-          <button type="submit" disabled={addMut.isPending || !adding.source_term.trim() || !adding.target_term.trim()} className="lecto-btn-ink inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[12px] font-medium disabled:opacity-45">
-            <Plus className="h-3.5 w-3.5" /> 添加
-          </button>
-        </div>
-      </form>
+      {!readOnly && (
+        <form
+          onSubmit={(e) => { e.preventDefault(); if (adding.source_term.trim() && adding.target_term.trim()) addMut.mutate(); }}
+          className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
+        >
+          <div className={`grid gap-2 ${compact ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'}`}>
+            <input value={adding.source_term} onChange={(e) => setAdding((a) => ({ ...a, source_term: e.target.value }))} placeholder="英文原词（如 Solis Basin）" className="lecto-input py-1.5 text-[12px]" />
+            <input value={adding.target_term} onChange={(e) => setAdding((a) => ({ ...a, target_term: e.target.value }))} placeholder="规范译名（如 索利斯盆地）" className="lecto-input py-1.5 text-[12px]" />
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input value={adding.note} onChange={(e) => setAdding((a) => ({ ...a, note: e.target.value }))} placeholder="备注（可选，如人名/地名）" className="lecto-input flex-1 py-1 text-[12px]" />
+            <button type="submit" disabled={addMut.isPending || !adding.source_term.trim() || !adding.target_term.trim()} className="lecto-btn-ink inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[12px] font-medium disabled:opacity-45">
+              <Plus className="h-3.5 w-3.5" /> 添加
+            </button>
+          </div>
+        </form>
+      )}
 
       {isLoading ? (
         <p className="py-6 text-center text-[12.5px] text-[var(--ink-muted)]">正在加载术语表…</p>
       ) : terms.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-6 text-center text-[12px] text-[var(--ink-muted)]">
-          本书暂无术语条目。添加后每批翻译会自动注入参考译名。
+          {readOnly ? '本书暂无术语条目。' : '本书暂无术语条目。添加后每批翻译会自动注入参考译名。'}
         </div>
       ) : (
         <div className="space-y-1.5">
           {terms.map((t) => {
+            if (readOnly) {
+              return (
+                <div key={t.id} className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[12px]">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="truncate font-semibold text-[var(--ink-primary)]">{t.source_term}</span>
+                    <span className="shrink-0 text-[var(--ink-secondary)]">{t.target_term}</span>
+                  </div>
+                  {t.note && <p className="mt-1 text-[11.5px] text-[var(--ink-muted)]">{t.note}</p>}
+                </div>
+              );
+            }
             const draft = drafts[t.id];
             const dirty = Boolean(draft && (draft.target !== t.target_term || draft.note !== t.note));
             return (
