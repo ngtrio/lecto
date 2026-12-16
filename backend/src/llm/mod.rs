@@ -19,7 +19,7 @@ use sqlx::FromRow;
 
 use crate::auth::AdminUser;
 use crate::db::DbPool;
-use crate::epub::{is_cjk, normalize_whitespace, TranslatableBlock};
+use crate::epub::TranslatableBlock;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
@@ -337,13 +337,6 @@ pub fn parse_xml_translation_tags(raw: &str, expected_ids: &HashSet<i32>) -> Has
 pub fn detect_degeneration(source: &str, translated: &str) -> bool {
     let (src_len, tr_len) = (source.chars().count(), translated.chars().count());
     tr_len == 0 || (src_len >= 12 && tr_len > src_len.saturating_mul(6).saturating_add(300))
-}
-
-pub fn is_untranslated_echo(source: &str, translated: &str, target_lang: &str) -> bool {
-    target_lang.to_ascii_lowercase().starts_with("zh")
-        && source.trim().chars().count() >= 40
-        && !translated.chars().any(is_cjk)
-        && normalize_whitespace(source).eq_ignore_ascii_case(&normalize_whitespace(translated))
 }
 
 // ============================================================================
@@ -771,8 +764,6 @@ fn run_bisect_slice<'a>(
             if detect_degeneration(&block.text, tr_text) {
                 saw_degen = true;
                 missing.push(block.clone());
-            } else if is_untranslated_echo(&block.text, tr_text, &cfg.target_lang) {
-                missing.push(block.clone());
             } else {
                 outcome.translated.insert(block.block_index, tr_text.clone());
             }
@@ -1096,5 +1087,38 @@ mod tests {
         let msgs = build_translation_messages(&blocks, "zh-CN", &glossary, &ctx, Some("文学克制风格"));
         assert!(msgs[0].content.contains("文学克制风格") && msgs[0].content.contains("<book_context>") && msgs[0].content.contains("<glossary>"));
         assert!(msgs[1].content.contains("<context_readonly") && msgs[1].content.contains("<lookahead_readonly") && msgs[1].content.contains("The bell struck four."));
+    }
+
+    #[tokio::test]
+    async fn accepts_verbatim_untranslatable_blocks_like_formulas_and_ciphertexts() {
+        use axum::{routing::post, Router};
+
+        let formula = "q = 3,490,529,510,847,650,949,147,849,619,903,898,133,417,764, 638,493,387,843,990,820,577";
+        let cipher = "OFYRCDMO, LXROK IJCS LBO LBCMKXPV XPV CPO PYDBLK";
+        let app = Router::new().route("/chat/completions", post(move || async move {
+            let xml = format!("<t id=\"0\">{formula}</t>\n<t id=\"1\">{cipher}</t>");
+            Json(serde_json::json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": xml}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20}
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let client = LlmClient::new(Duration::from_millis(5));
+        let cfg = ResolvedAiConfig {
+            base_url: format!("http://{addr}"), api_key: String::new(),
+            translate_model: "mock".into(), lookup_model: "mock".into(),
+            target_lang: "zh-CN".into(), system_prompt: None,
+        };
+        let blocks = vec![
+            TranslatableBlock { block_index: 0, source_hash: "h0".into(), text: formula.into() },
+            TranslatableBlock { block_index: 1, source_hash: "h1".into(), text: cipher.into() },
+        ];
+        let out = translate_batch_with_bisection(&client, &cfg, &blocks, &[], &BatchContext::default()).await.unwrap();
+        assert!(out.failed.is_empty(), "expected no failures, got: {:?}", out.failed);
+        assert_eq!(out.translated.get(&0).map(String::as_str), Some(formula));
+        assert_eq!(out.translated.get(&1).map(String::as_str), Some(cipher));
     }
 }
