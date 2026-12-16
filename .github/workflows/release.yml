@@ -23,7 +23,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   resolve-meta:
-    name: Resolve & Validate Release Metadata
+    name: Resolve Image Metadata
     needs: verify
     runs-on: ubuntu-latest
     outputs:
@@ -36,10 +36,7 @@ jobs:
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
       created: ${{ steps.meta.outputs.created }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Validate manifests and compute image tags
+      - name: Compute image tags from branch or Git tag
         id: meta
         env:
           REPO: ${{ github.repository }}
@@ -64,20 +61,6 @@ jobs:
             IS_RELEASE="true"
             TAG_NAME="$REF_NAME"
             VERSION="${REF_NAME#v}"
-
-            # Enforce version consistency across Git tag, Cargo.toml, Cargo.lock, and web/package.json
-            python3 - "$VERSION" <<'PY'
-          import json, pathlib, sys, tomllib
-          expected = sys.argv[1]
-          cargo_ver = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-          web_ver = json.loads(pathlib.Path("web/package.json").read_text())["version"]
-          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
-          lock_vers = [p["version"] for p in lock["package"] if p["name"] == "lecto-backend"]
-          assert cargo_ver == expected, f"Cargo.toml version ({cargo_ver}) != tag ({expected})"
-          assert web_ver == expected, f"web/package.json version ({web_ver}) != tag ({expected})"
-          assert lock_vers == [expected], f"Cargo.lock lecto-backend version ({lock_vers}) != tag ({expected})"
-          print(f"Verified version sync across tag/Cargo.toml/Cargo.lock/web/package.json: {expected}")
-          PY
 
             TAGS+=("${IMAGE_LOWER}:${VERSION}")
             PRIMARY_TAG="${IMAGE_LOWER}:${VERSION}"

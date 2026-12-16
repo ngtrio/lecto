@@ -49,14 +49,6 @@ docker-smoke:
     curl -fsS http://127.0.0.1:18765/ | grep -q '<div id="root"></div>'
     echo "Docker smoke test passed."
 
-# Prepare a release PR (bumps Cargo.toml, Cargo.lock via cargo, web/package.json, CHANGELOG.md)
-release version:
-    ./scripts/release.sh "{{version}}"
-
-# Tag main and push v<version> after the release PR is merged (triggers GHCR + GitHub Release)
-tag version:
-    ./scripts/release.sh --tag "{{version}}"
-
 # Safely upgrade a local deployment directory (pull -> SQLite backup -> up -d -> healthcheck)
 upgrade-local dir=".":
     ./scripts/upgrade.sh "{{dir}}"
