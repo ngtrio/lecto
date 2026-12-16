@@ -1,10 +1,18 @@
-# Lecto
+<p align="center">
+  <img src="web/public/favicon.svg" width="76" height="76" alt="Lecto" />
+</p>
 
-[![CI](https://github.com/ngtrio/lecto/actions/workflows/ci.yml/badge.svg)](https://github.com/ngtrio/lecto/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/ngtrio/lecto)](https://github.com/ngtrio/lecto/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">Lecto</h1>
 
-A lightweight, self-hosted EPUB library and bilingual English–Chinese reader in a single container.
+<p align="center">
+  A lightweight, self-hosted EPUB library and bilingual English–Chinese reader in a single container.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ngtrio/lecto/actions/workflows/ci.yml"><img src="https://github.com/ngtrio/lecto/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/ngtrio/lecto/releases"><img src="https://img.shields.io/github/v/release/ngtrio/lecto" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
 Lecto compiles its React frontend into a single Rust binary backed by SQLite (WAL) — no Calibre dependency, low memory footprint (<100 MB idle), and single-directory persistence.
 

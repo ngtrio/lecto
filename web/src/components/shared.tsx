@@ -61,8 +61,15 @@ export function useToastMutation<TData, TVars = void>({
 }
 
 export function BrandMark({ size = 'sm' }: { size?: 'sm' | 'md' }) {
-  const cls = size === 'md' ? 'h-9 w-9 rounded-lg text-[17px]' : 'h-6 w-6 rounded-md text-[13px]';
-  return <span className={`font-editorial inline-flex items-center justify-center font-bold lecto-btn-ink ${cls}`}>L</span>;
+  const cls = size === 'md' ? 'h-9 w-9' : 'h-6 w-6';
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" className={`shrink-0 ${cls}`}>
+      <rect width="64" height="64" rx="14" fill="#B05A31" />
+      <path d="M15 15C15 13.3 16.3 12 18 12H25C28.5 12 30.8 14 31.4 17V49C30 47 27.5 45.8 24 45.8H18C16.3 45.8 15 44.5 15 42.8Z" fill="#FAF8F4" />
+      <path d="M33.6 31C34.8 29.2 37.2 28 40.2 28H46C47.7 28 49 29.3 49 31V42.8C49 44.5 47.7 45.8 46 45.8H40.2C37.2 45.8 34.8 47 33.6 49Z" fill="#FAF8F4" />
+      <path d="M42 12.5C42.4 16.2 43.4 17.2 47 17.6C43.4 18 42.4 19 42 22.7C41.6 19 40.6 18 37 17.6C40.6 17.2 41.6 16.2 42 12.5Z" fill="#FAF8F4" />
+    </svg>
+  );
 }
 
 export function ProgressBar({
