@@ -1,140 +1,96 @@
 # Lecto
 
-**Lecto** 是一款自用优先、面向开源社区打磨的**单容器轻量自托管 EPUB 电子书管理与英文双语精读服务**。
+[![CI](https://github.com/ngtrio/lecto/actions/workflows/ci.yml/badge.svg)](https://github.com/ngtrio/lecto/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ngtrio/lecto)](https://github.com/ngtrio/lecto/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-前端（Vite + React + 自研流式 DOM 阅读内核）在构建期编译为静态 SPA，经由 `rust-embed` 直接内嵌进 Rust（Axum + `sqlx` SQLite WAL）单二进制可执行文件中：无需 Calibre 依赖、零运维单文件存储、空载内存占用低于 100 MB，适合个人或家庭少量账号长期自托管使用。
+A lightweight, self-hosted EPUB library and bilingual English–Chinese reader in a single container.
 
----
+Lecto compiles its React frontend into a single Rust binary backed by SQLite (WAL) — no Calibre dependency, low memory footprint (<100 MB idle), and single-directory persistence.
 
-## 核心特性
+## Features
 
-- **单容器轻量化部署 & 前后台权限分离**
-  - 首次启动引导创建管理员账号，关闭公开注册，支持一次性邀请码添加家庭成员。
-  - 书库运维（批量上传 EPUB、元数据与封面编辑、删书、全局 AI 接口配置、双栏出版翻译工作台与后台整书翻译队列）集中在管理后台（`/admin`）；前台面向所有成员提供纯净阅读、个人书架、阅读进度与划线隔离。
-- **纯只读 EPUB 入库与智能翻译体检**
-  - 入库计算 `sha256` 全站去重且绝不改写原始 EPUB 文件，自动解析 OPF 元数据、目录与封面。
-  - 毫秒级入库体检：基于正文语种探测自动防呆跳过中文书，自动识别封面/版权/目录/索引等非正文跳过页，并预估待译章节数与 Token 消耗区间。
-- **桌面 & 移动端响应式现代精读阅读器**
-  - 采用后端按章流式解析清洗 + 前端自研可控 DOM 阅读内核（零 iframe、首屏秒开、预取下一章），支持单栏精读（逐段双语）、桌面宽屏左右对照双栏、按屏滚页、原位脚注气泡、插图灯箱、4 套温润阅读主题（纸感暖白 / 羊皮护眼 / 青绿柔光 / 深邃墨夜）、3 组中英字体配对、交互式多级目录以及跨设备防抖同步阅读进度。
-- **英文双语精读工作流**
-  - **三模式零跳动秒切**：`original`（纯原文）、`dual`（逐段/左右对照双语）、`translated`（纯译文）；后端单源打标 `data-lecto-block` 与确定性块偏移锚点，配合原生 `CSS Custom Highlight API` 实现零偏移划线高亮。
-  - **共享译文缓存 & 双优先级调度**：译文全站共享，换模型、换设备或换家庭成员零重复调用 LLM；管理后台翻译工作台支持按章试翻、断点续翻、启停、单段带上下文重翻、失败块重试与限流/欠费保护；阅读器划词释义享有高于后台翻译的实时抢占优先级。
-  - **本书术语表**：支持译前 AI 自动提取候选专名并人工增删改，翻译时自动注入上下文保持全书译名一致。
-  - **OpenAI-Compatible 接口**：兼容 OpenAI、DeepSeek、Qwen、Gemini 及本地 Ollama 等 `/v1/chat/completions` 接口；管理员统一配置全局接口，API Key 采用 AES-256-GCM 加密落库。
-- **多色划线笔记、Obsidian 导出与划词 AI 释义**
-  - 支持 5 种语义高亮色与批注、按章节分组定位，以及一键导出带 YAML Frontmatter 的结构化 **Obsidian Markdown** 笔记。
-  - 选中英文单词、短语或长难句时，自动携带所在完整句语境流式获取 AI 释义，并可一键存为笔记或加入本书术语表。
+- **Single-container & multi-user**: First-run admin setup, invite-only accounts, centralized library management (`/admin`), and isolated shelves, progress, and highlights per user.
+- **Read-only EPUB storage**: SHA-256 deduplication without modifying original files, automatic OPF metadata/TOC/cover extraction, and language/token preflight checks.
+- **Responsive DOM reader**: Fast chapter-by-chapter streaming reader for desktop and mobile with single-column and side-by-side bilingual layouts, 4 reading themes, footnotes, image lightbox, and cross-device progress sync.
+- **Bilingual translation workflow**: Instant switching across original, bilingual, and translated views; shared translation cache across all users; per-book glossary extraction and editing; background translation workbench with pause/resume and retry.
+- **Highlights, AI lookup & Obsidian export**: 5 highlight colors, contextual AI word/sentence lookup, and one-click Markdown export with YAML frontmatter.
+- **OpenAI-compatible providers**: Works with OpenAI, DeepSeek, Qwen, Gemini, Ollama, and any `/v1/chat/completions` API. API keys are encrypted at rest with AES-256-GCM.
 
----
+## Quick Start
 
-## Docker Compose 一键部署
-
-### 1. 快速启动（SQLite WAL）
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR as `ghcr.io/ngtrio/lecto:latest` (stable releases) and `:edge` (`main` branch).
 
 ```bash
-git clone <repository-url>
-cd lecto
-
-# 预先创建数据目录（容器内以 UID/GID 1000 的非 root 用户 lecto 运行）
-mkdir -p data
-
-# 构建并后台启动单容器服务（首次启动会自动构建本地镜像）
+mkdir -p lecto/data && cd lecto
+curl -fsSLO https://raw.githubusercontent.com/ngtrio/lecto/main/docker-compose.yml
 docker compose up -d
 ```
 
-启动完成后访问 `http://localhost:8765`：
-1. 首次访问时系统会自动进入 `/setup` 页面，引导创建首位管理员账号。
-2. 登录后进入 **管理后台（`/admin`）**，配置 OpenAI-Compatible AI 接口并上传 `.epub` 电子书即可开始阅读与双语精读。
+Open `http://localhost:8765` to create the initial admin account, then visit `/admin` to configure an AI provider and upload EPUB files.
 
-### 2. 数据持久化与目录结构
+> The container runs as non-root user `lecto` (UID/GID `1000`) and stores all state under `/data` (`lecto.db`, `.secret_key`, `blobs/`, `covers/`).
 
-挂载目录 `./data:/data` 保存全部状态，升级容器只需重建镜像并重启即可无损保留数据：
-
-```text
-data/
-├── lecto.db        # SQLite WAL 数据库
-├── .secret_key     # 未显式配置 LECTO_SECRET_KEY 时自动生成的持久密钥
-├── blobs/          # 按 sha256 分片存储的不可变原始 EPUB 文件
-└── covers/         # 提取或上传的书籍封面图
-```
-
-### 3. HTTPS 反向代理与密钥建议
-
-- **HTTPS 部署**：在 Nginx / Caddy / Traefik 后对外提供 HTTPS 时，建议在 `docker-compose.yml` 中取消注释 `LECTO_COOKIE_SECURE: "true"`（并为 SSE 端点关闭反向代理缓冲，例如 Nginx 设置 `proxy_buffering off;`）。
-- **固定加密密钥**：如需跨机器迁移或独立管理密钥，可取消注释 `LECTO_SECRET_KEY` 并填入随机密钥（例如 `openssl rand -hex 32`）。
-
----
-
-## 环境变量说明
-
-| 环境变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `LECTO_DATA_DIR` | `./data`（容器内 `/data`） | 持久化数据目录，存放 SQLite 数据库、`.secret_key`、原始 EPUB `blobs/` 与封面 `covers/` |
-| `LECTO_PORT` | `8765` | HTTP 服务监听端口 |
-| `LECTO_DATABASE_URL` | `sqlite://<LECTO_DATA_DIR>/lecto.db?mode=rwc` | 可选；自定义 SQLite 数据库文件路径 |
-| `LECTO_SECRET_KEY` | 自动生成至 `<LECTO_DATA_DIR>/.secret_key` | 可选；用于 Session 签名与数据库中 AI API Key 的 AES-256-GCM 加密 |
-| `LECTO_COOKIE_SECURE` | `false` | 可选；设为 `true` 或 `1` 时为 Session Cookie 添加 `Secure` 属性（HTTPS 部署建议开启） |
-| `RUST_LOG` | `lecto_backend=info,tower_http=info` | 可选；Rust `tracing` 日志过滤级别 |
-
----
-
-## 本地开发
-
-### 环境要求
-
-- **Rust**：支持 Edition 2024 的工具链（Rust `1.85+`），以及 C 编译工具链（`build-essential` / Xcode CLT，用于编译内嵌 SQLite 与 `ring`）
-- **Node.js**：`22+`
-- **pnpm**：`10+`（可通过 `corepack enable` 启用）
-
-### 开发模式运行
+To build from source instead:
 
 ```bash
-# 1. 安装前端依赖，并首次构建 web/dist（Rust 通过 rust-embed 在编译期校验 web/dist 目录存在）
+git clone https://github.com/ngtrio/lecto.git
+cd lecto && mkdir -p data
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
+
+## Configuration
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LECTO_DATA_DIR` | `./data` (`/data` in Docker) | Persistent data directory for SQLite DB, keys, EPUBs, and covers |
+| `LECTO_PORT` | `8765` | HTTP listen port |
+| `LECTO_DATABASE_URL` | `sqlite://<LECTO_DATA_DIR>/lecto.db?mode=rwc` | Custom SQLite connection URL |
+| `LECTO_SECRET_KEY` | Auto-generated in `<LECTO_DATA_DIR>/.secret_key` | Master key for session signing and AES-256-GCM API key encryption |
+| `LECTO_COOKIE_SECURE` | `false` | Set to `true` or `1` when serving over HTTPS |
+| `RUST_LOG` | `lecto_backend=info,tower_http=info` | Rust `tracing` log filter |
+
+**Reverse proxy note**: When running behind HTTPS (Nginx, Caddy, Traefik), set `LECTO_COOKIE_SECURE=true` and disable response buffering for SSE endpoints (e.g. `proxy_buffering off;` in Nginx).
+
+## Upgrading
+
+Use the included upgrade script to pull the latest image, back up SQLite safely, restart the container, and verify its healthcheck:
+
+```bash
+./scripts/upgrade.sh /path/to/your/lecto
+```
+
+## Development
+
+**Prerequisites**: Rust `1.91+` (with a C toolchain), Node.js `22+`, pnpm `10+`.
+
+```bash
+# Install frontend deps and build web/dist once (required at compile time by rust-embed)
 pnpm --dir web install
 pnpm --dir web run build
 
-# 2. 启动前端开发服务器（默认 http://localhost:5173，自动将 /api 代理至 127.0.0.1:8765）
+# Run frontend dev server (http://localhost:5173, proxies /api to :8765)
 pnpm --dir web run dev
 
-# 3. 另开终端启动 Rust 后端（默认监听 http://127.0.0.1:8765）
+# In another terminal, run backend (http://127.0.0.1:8765)
 cargo run --bin lecto
 ```
 
-> 若后端使用自定义端口（如 `LECTO_PORT=9000 cargo run --bin lecto`），可在启动前端时同步指定 `LECTO_PORT=9000 pnpm --dir web run dev`，Vite 代理会自动跟随该端口。
-
-### 测试与生产单二进制构建
+Run checks and tests:
 
 ```bash
-# 运行后端单元测试与集成测试（含 EPUB 块提取 Golden Test 与本地 Mock OpenAI 端到端测试）
-cargo test --workspace
-
-# 运行前端测试（锚点定位、选区上下文与 SSE 流解析单测）
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 pnpm --dir web test
+```
 
-# 编译前端静态包并打入单二进制 release 可执行文件（产物：target/release/lecto）
+Build a standalone release binary (`target/release/lecto`):
+
+```bash
 pnpm --dir web run build
 cargo build --release --bin lecto
 ```
 
----
-
-## 项目结构
-
-```text
-lecto/
-├── Cargo.toml                   # Rust workspace（edition 2024）
-├── backend/                     # Rust Axum + sqlx (SQLite WAL) 后端服务
-│   └── src/                     # schema.sql / db / auth / epub / storage / llm / translation / library / reader / web_assets
-├── web/                         # Vite + React + TypeScript + TanStack SPA
-│   ├── src/lib/api/             # 精简手写 API 客户端与 SSE 划词释义流
-│   └── src/lib/reader-engine/   # 自研流式 DOM 阅读内核（左右对照双语、按屏滚页与原生高亮）
-├── fixtures/                    # EPUB 块提取与清洗打标一致性的 Golden Test 夹具
-├── Dockerfile                   # 三阶段单容器构建（Node -> Rust -> Debian slim）
-└── docker-compose.yml           # 单容器一键部署配置
-```
-
----
-
 ## License
 
-本项目采用 [MIT License](./Cargo.toml) 开源。
+Licensed under the [MIT License](LICENSE).
