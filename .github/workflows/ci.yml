@@ -97,7 +97,7 @@ jobs:
           context: .
           load: true
           tags: lecto:smoke
-          cache-from: type=gha,scope=docker-amd64
+          cache-from: type=gha,scope=docker-linux-amd64
 
       - name: Smoke test running container
         run: |
