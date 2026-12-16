@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  frontend:
+    name: Frontend (build & test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and build
+        working-directory: web
+        run: pnpm run build
+
+      - name: Run unit tests
+        working-directory: web
+        run: pnpm test
+
+      - name: Upload built web/dist for backend tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  backend:
+    name: Backend (clippy & test)
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built web/dist
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: web/dist
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  docker-smoke:
+    name: Docker (build & smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: lecto:smoke
+          cache-from: type=gha,scope=docker-amd64
+
+      - name: Smoke test running container
+        run: |
+          set -euo pipefail
+          CONTAINER_NAME="lecto-smoke"
+          VOLUME_NAME="lecto-smoke-data"
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            docker volume rm -f "$VOLUME_NAME" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --health-interval=2s \
+            --health-start-period=1s \
+            -p 127.0.0.1:18765:8765 \
+            -v "${VOLUME_NAME}:/data" \
+            lecto:smoke
+
+          echo "Waiting for container healthcheck..."
+          for i in $(seq 1 45); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER_NAME" 2>/dev/null || echo "starting")
+            if [ "$status" = "healthy" ]; then
+              echo "Container is healthy after ${i}s."
+              break
+            fi
+            if [ "$status" = "unhealthy" ] || [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME")" != "true" ]; then
+              echo "Container failed to become healthy (status: $status)."
+              docker logs "$CONTAINER_NAME"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          final_status=$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER_NAME")
+          if [ "$final_status" != "healthy" ]; then
+            echo "Timed out waiting for healthy container (status: $final_status)."
+            docker logs "$CONTAINER_NAME"
+            exit 1
+          fi
+
+          echo "Verifying /api/v1/auth/status..."
+          auth_body=$(curl -fsS http://127.0.0.1:18765/api/v1/auth/status)
+          echo "$auth_body" | grep -q '"needs_setup":true'
+
+          echo "Verifying embedded SPA at /..."
+          spa_body=$(curl -fsS http://127.0.0.1:18765/)
+          echo "$spa_body" | grep -q '<div id="root"></div>'
+
+          echo "Docker smoke test passed."

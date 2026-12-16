@@ -1,0 +1,304 @@
+name: Release & Publish Image
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify:
+    name: Verify CI
+    uses: ./.github/workflows/ci.yml
+
+  release-please:
+    name: Release Please
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      major: ${{ steps.release.outputs.major }}
+      minor: ${{ steps.release.outputs.minor }}
+    steps:
+      # Note: PRs opened with GITHUB_TOKEN do not auto-trigger pull_request workflows.
+      # If you require CI checks on Release PRs via branch protection, either close & reopen
+      # the Release PR or configure a fine-grained PAT / GitHub App token here.
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  resolve-meta:
+    name: Resolve Image Metadata
+    needs: [verify, release-please]
+    if: always() && needs.verify.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped')
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      version: ${{ steps.meta.outputs.version }}
+      tags: ${{ steps.meta.outputs.tags }}
+      primary_tag: ${{ steps.meta.outputs.primary_tag }}
+      created: ${{ steps.meta.outputs.created }}
+    steps:
+      - name: Compute image tags and OCI version
+        id: meta
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          RP_CREATED: ${{ needs.release-please.outputs.release_created }}
+          RP_VERSION: ${{ needs.release-please.outputs.version }}
+          RP_MAJOR: ${{ needs.release-please.outputs.major }}
+          RP_MINOR: ${{ needs.release-please.outputs.minor }}
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="${REGISTRY}/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${SHA:0:7}"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          IS_RELEASE="false"
+          VERSION=""
+          MAJOR=""
+          MINOR=""
+
+          if [ "$RP_CREATED" = "true" ] && [ -n "$RP_VERSION" ]; then
+            IS_RELEASE="true"
+            VERSION="$RP_VERSION"
+            MAJOR="$RP_MAJOR"
+            MINOR="$RP_MINOR"
+          elif [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            IS_RELEASE="true"
+            VERSION="${REF_NAME#v}"
+            MAJOR="${VERSION%%.*}"
+            rest="${VERSION#*.}"
+            MINOR="${rest%%.*}"
+          else
+            VERSION="edge-${SHORT_SHA}"
+          fi
+
+          TAGS=()
+          if [ "$REF" = "refs/heads/main" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAGS+=("${IMAGE_LOWER}:edge")
+            TAGS+=("${IMAGE_LOWER}:sha-${SHORT_SHA}")
+          fi
+
+          PRIMARY_TAG="${IMAGE_LOWER}:edge"
+          if [ "$IS_RELEASE" = "true" ]; then
+            TAGS+=("${IMAGE_LOWER}:${VERSION}")
+            PRIMARY_TAG="${IMAGE_LOWER}:${VERSION}"
+            # Only move :X.Y and :latest for stable semver releases (no prerelease suffix)
+            if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              TAGS+=("${IMAGE_LOWER}:${MAJOR}.${MINOR}")
+              TAGS+=("${IMAGE_LOWER}:latest")
+              PRIMARY_TAG="${IMAGE_LOWER}:latest"
+            fi
+          fi
+
+          {
+            echo "image=${IMAGE_LOWER}"
+            echo "version=${VERSION}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "created=${CREATED}"
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-image:
+    name: Build Image (${{ matrix.platform }})
+    needs: resolve-meta
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.resolve-meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.title=Lecto
+            org.opencontainers.image.description=Lightweight self-hosted EPUB manager & bilingual reader
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ needs.resolve-meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.resolve-meta.outputs.created }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    name: Merge Multi-Arch Manifest & Attest
+    needs: [resolve-meta, build-image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        id: merge
+        env:
+          IMAGE: ${{ needs.resolve-meta.outputs.image }}
+          PRIMARY_TAG: ${{ needs.resolve-meta.outputs.primary_tag }}
+          TAGS_RAW: ${{ needs.resolve-meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS_RAW"
+
+          SOURCES=()
+          for f in /tmp/digests/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+
+          MERGED_DIGEST=$(docker buildx imagetools inspect "$PRIMARY_TAG" --format '{{.Manifest.Digest}}')
+          echo "digest=${MERGED_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Published Multi-Arch Image"
+            echo ""
+            echo "**Digest:** \`${MERGED_DIGEST}\`"
+            echo ""
+            echo "**Tags:**"
+            while IFS= read -r tag; do
+              [ -n "$tag" ] && echo "- \`${tag}\`"
+            done <<< "$TAGS_RAW"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ needs.resolve-meta.outputs.image }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+  scan-image:
+    name: Vulnerability Scan (Trivy)
+    needs: [resolve-meta, merge-manifest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan published image (table)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ needs.resolve-meta.outputs.image }}@${{ needs.merge-manifest.outputs.digest }}
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Generate SARIF report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ needs.resolve-meta.outputs.image }}@${{ needs.merge-manifest.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v4
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-container-image

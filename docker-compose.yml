@@ -1,9 +1,8 @@
 services:
   lecto:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: lecto:latest
+    # Prebuilt multi-arch image (linux/amd64, linux/arm64).
+    # Use :edge to track the latest main branch build, or pin a release like :0.2.0.
+    image: ghcr.io/ngtrio/lecto:latest
     container_name: lecto
     restart: unless-stopped
     ports:

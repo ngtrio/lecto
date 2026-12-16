@@ -26,9 +26,15 @@ web/coverage
 # Documentation, specs & scripts not required in image build
 docs
 scripts
+backups
 README.md
+CHANGELOG.md
 Dockerfile
 docker-compose.yml
+docker-compose.*.yml
+justfile
+release-please-config.json
+.release-please-manifest.json
 
 # Backend integration tests & generated OpenAPI schema
 backend/tests

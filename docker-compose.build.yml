@@ -1,0 +1,8 @@
+# Override file for building Lecto locally from source instead of pulling from GHCR:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  lecto:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lecto:local
