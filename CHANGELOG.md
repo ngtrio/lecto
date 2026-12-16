@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.1](https://github.com/ngtrio/lecto/compare/v0.1.0...v0.1.1) (2026-12-16)
+
+
+### Features
+
+* **ui:** add Lecto brand icon, favicons, PWA manifest, and pre-1.0 patch release rule ([#3](https://github.com/ngtrio/lecto/issues/3)) ([0fbf19b](https://github.com/ngtrio/lecto/commit/0fbf19b8c34e5396b49f3128b803a75e6b6ceb91))
+
+
+### Bug Fixes
+
+* **auth:** restrict glossary mutations and edit controls to admins ([0db6b36](https://github.com/ngtrio/lecto/commit/0db6b364a25c7badb6ffda3c4d0db4a0e095beef))
+
 ## 0.1.0 (2026-12-16)
 
 
