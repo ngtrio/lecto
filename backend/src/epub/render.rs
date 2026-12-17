@@ -192,9 +192,15 @@ fn is_print_only_media(media: Option<&str>) -> bool {
     media.is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
 }
 
-/// Extract OPF-relative hrefs of `<link rel="stylesheet">` tags referenced by a chapter document.
-pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str) -> Vec<String> {
-    let doc = Html::parse_document(html_str);
+fn is_css_mime_attr(mime: Option<&str>) -> bool {
+    match mime.map(|m| m.split(';').next().unwrap_or("").trim()) {
+        None | Some("") => true,
+        Some(base) => base.eq_ignore_ascii_case("text/css"),
+    }
+}
+
+/// Extract OPF-relative hrefs of CSS `<link rel="stylesheet">` tags (ignoring `.xpgt` XML templates, etc.).
+pub(super) fn extract_linked_stylesheet_hrefs_from_doc(doc: &Html, chapter_href: &str) -> Vec<String> {
     let chapter_dir = dir_prefix(&normalize_rel_href(chapter_href));
     let link_sel = Selector::parse("link[href]").unwrap();
     let mut seen = HashSet::new();
@@ -203,7 +209,10 @@ pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str
         let rel = el.value().attr("rel").unwrap_or("");
         let is_sheet = rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
             && !rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("alternate"));
-        if !is_sheet || is_print_only_media(el.value().attr("media")) {
+        if !is_sheet
+            || is_print_only_media(el.value().attr("media"))
+            || !is_css_mime_attr(el.value().attr("type"))
+        {
             continue;
         }
         let Some(raw) = el.value().attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
@@ -214,6 +223,7 @@ pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str
             || lower.starts_with("https://")
             || lower.starts_with("data:")
             || lower.starts_with("javascript:")
+            || lower.ends_with(".xpgt")
         {
             continue;
         }
@@ -224,6 +234,11 @@ pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str) -> Vec<String> {
+    extract_linked_stylesheet_hrefs_from_doc(&Html::parse_document(html_str), chapter_href)
 }
 
 /// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
@@ -239,27 +254,33 @@ pub fn sanitize_and_annotate_chapter_with_css(
     chapter_href: &str,
 ) -> RenderedChapter {
     let doc = Html::parse_document(html_str);
+    sanitize_and_annotate_doc_with_css(&doc, html_str.len(), linked_stylesheets, book_id, chapter_href)
+}
+
+pub(super) fn sanitize_and_annotate_doc_with_css(
+    doc: &Html,
+    size_hint: usize,
+    linked_stylesheets: &[String],
+    book_id: &str,
+    chapter_href: &str,
+) -> RenderedChapter {
     let chapter_norm = normalize_rel_href(chapter_href);
-    let root = chapter_root(&doc);
+    let root = chapter_root(doc);
     let blocks = collect_blocks(root);
 
-    // Combine linked stylesheets + chapter `<style>` blocks and sanitize via lightningcss AST.
-    let mut combined_css = String::new();
-    for sheet in linked_stylesheets {
-        combined_css.push_str(sheet);
-        combined_css.push('\n');
-    }
+    // Sanitize each linked stylesheet + chapter `<style>` block independently via lightningcss AST.
     let style_sel = Selector::parse("style").unwrap();
-    for el in doc.select(&style_sel) {
-        if is_print_only_media(el.value().attr("media")) {
-            continue;
-        }
-        for txt in el.text() {
-            combined_css.push_str(txt);
-        }
-        combined_css.push('\n');
-    }
-    let css = css::sanitize_stylesheet(&combined_css);
+    let inline_style_blocks: Vec<String> = doc
+        .select(&style_sel)
+        .filter(|el| !is_print_only_media(el.value().attr("media")) && is_css_mime_attr(el.value().attr("type")))
+        .map(|el| el.text().collect::<String>())
+        .collect();
+    let css = css::sanitize_stylesheets(
+        linked_stylesheets
+            .iter()
+            .map(String::as_str)
+            .chain(inline_style_blocks.iter().map(String::as_str)),
+    );
 
     // Pass 1: discover footnote/endnote elements with IDs so `<a href="#fn1">` can be tagged `data-lecto-noteref`.
     let mut footnote_ids = HashSet::new();
@@ -279,7 +300,7 @@ pub fn sanitize_and_annotate_chapter_with_css(
 
     // Pass 2: serialize chapter body with strict allowlist + `data-lecto-block`.
     let mut ctx = SanitizeCtx { footnote_ids, pending_blocks: &blocks, ..SanitizeCtx::new(book_id, &chapter_norm) };
-    let mut html = String::with_capacity(html_str.len());
+    let mut html = String::with_capacity(size_hint);
     serialize_children(root, &mut ctx, &mut html, ForeignNs::Html);
     debug_assert!(ctx.pending_blocks.is_empty(), "serializer skipped a translatable block");
 
@@ -698,6 +719,7 @@ mod tests {
         let html = r##"<?xml version="1.0" encoding="utf-8"?>
         <html xmlns="http://www.w3.org/1999/xhtml">
           <head>
+            <link rel="stylesheet" type="application/vnd.adobe-page-template+xml" href="../Styles/page-template.xpgt" />
             <link rel="stylesheet" href="../Styles/book.css" />
             <link rel="stylesheet" media="print" href="../Styles/print.css" />
             <style>.sub { font-weight: bold !important; color: red; }</style>

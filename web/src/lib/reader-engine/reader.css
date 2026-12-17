@@ -2,7 +2,7 @@
  * typographic vars (`--r-font-size`, `--r-lh`, `--r-max-w`, `--r-tr-*`) are set by the engine root.
  * Cascade layers guarantee: Tailwind base < Lecto base < EPUB publisher CSS < Lecto bilingual/user rules. */
 
-@layer base, lecto-base, epub-publisher, lecto-user;
+@layer theme, base, lecto-base, epub-publisher, lecto-user, components, utilities;
 
 @layer lecto-user {
 .lecto-reader-root {
@@ -268,11 +268,13 @@
 .lecto-pair {
   position: relative;
   display: block;
+  border: 0;
   border-radius: 4px;
   padding: 9px 14px;
   margin: 0 -14px 0.85em;
   transition: opacity 220ms ease, background-color 200ms ease;
 }
+.lecto-child-pair,
 .lecto-orig {
   margin: 0;
   padding: 0;

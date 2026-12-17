@@ -13,12 +13,14 @@ use lightningcss::properties::border::{BorderSideWidth, BorderStyle, BorderWidth
 use lightningcss::properties::font::{
     AbsoluteFontSize, FontFamily, FontSize, GenericFontFamily, VerticalAlign,
 };
+use lightningcss::properties::list::{CounterStyle, ListStyleType};
 use lightningcss::properties::text::{Spacing, TextDecorationLine};
 use lightningcss::properties::Property;
 use lightningcss::rules::{CssRule, CssRuleList};
-use lightningcss::selector::{Combinator, Component, Selector, SelectorList};
+use lightningcss::selector::{Combinator, Component, PseudoClass, PseudoElement, Selector, SelectorList};
 use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
 use lightningcss::traits::ToCss;
+use lightningcss::values::color::CssColor;
 use lightningcss::values::ident::Ident;
 use lightningcss::values::length::{Length, LengthPercentage, LengthPercentageOrAuto, LengthValue};
 use lightningcss::values::percentage::{DimensionPercentage, Percentage};
@@ -27,6 +29,13 @@ use lightningcss::vendor_prefix::VendorPrefix;
 pub const EPUB_CLASS_PREFIX: &str = "epub-";
 const SCOPE_CLASS: &str = "lecto-reader-article";
 const MAX_CSS_INPUT_BYTES: usize = 512 * 1024;
+const LECTO_WRAPPER_CLASSES: &[&str] = &[
+    "lecto-pair",
+    "lecto-child-pair",
+    "lecto-orig",
+    "lecto-tr",
+    "lecto-inline-notes",
+];
 
 /// Returns true if `token` is a safe ASCII/Unicode CSS class name (no whitespace, quotes, or brackets).
 pub fn is_safe_class_token(token: &str) -> bool {
@@ -35,37 +44,60 @@ pub fn is_safe_class_token(token: &str) -> bool {
         && token.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-/// Sanitize and scope chapter stylesheets into a single `@layer epub-publisher { ... }` block.
-pub fn sanitize_stylesheet(raw_css: &str) -> String {
-    let trimmed = raw_css.trim();
-    if trimmed.is_empty() {
-        return String::new();
+/// Sanitize and scope multiple chapter stylesheets/blocks independently into a single
+/// `@layer epub-publisher { ... }` block so syntax errors or non-CSS payloads in one file
+/// never corrupt subsequent stylesheets.
+pub fn sanitize_stylesheets<'a>(sheets: impl IntoIterator<Item = &'a str>) -> String {
+    let mut remaining_budget = MAX_CSS_INPUT_BYTES;
+    let mut merged = String::new();
+
+    for raw_css in sheets {
+        if remaining_budget == 0 {
+            break;
+        }
+        let trimmed = raw_css.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let capped = if trimmed.len() > remaining_budget {
+            let cut = trimmed.floor_char_boundary(remaining_budget);
+            &trimmed[..cut]
+        } else {
+            trimmed
+        };
+        remaining_budget = remaining_budget.saturating_sub(capped.len());
+
+        let Ok(mut sheet) = StyleSheet::parse(
+            capped,
+            ParserOptions { error_recovery: true, ..Default::default() },
+        ) else {
+            continue;
+        };
+
+        let mut kept = Vec::new();
+        collect_safe_rules(sheet.rules, &mut kept);
+        if kept.is_empty() {
+            continue;
+        }
+
+        sheet.rules = CssRuleList(kept);
+        if let Ok(out) = sheet.to_css(PrinterOptions { minify: true, ..Default::default() })
+            && !out.code.is_empty()
+        {
+            merged.push_str(&out.code);
+        }
     }
-    let capped = if trimmed.len() > MAX_CSS_INPUT_BYTES {
-        let cut = trimmed.floor_char_boundary(MAX_CSS_INPUT_BYTES);
-        &trimmed[..cut]
+
+    if merged.is_empty() {
+        String::new()
     } else {
-        trimmed
-    };
-
-    let Ok(mut sheet) = StyleSheet::parse(
-        capped,
-        ParserOptions { error_recovery: true, ..Default::default() },
-    ) else {
-        return String::new();
-    };
-
-    let mut kept = Vec::new();
-    collect_safe_rules(sheet.rules, &mut kept);
-    if kept.is_empty() {
-        return String::new();
+        format!("@layer epub-publisher{{{merged}}}")
     }
+}
 
-    sheet.rules = CssRuleList(kept);
-    match sheet.to_css(PrinterOptions { minify: true, ..Default::default() }) {
-        Ok(out) if !out.code.is_empty() => format!("@layer epub-publisher{{{}}}", out.code),
-        _ => String::new(),
-    }
+/// Sanitize and scope a chapter stylesheet into a single `@layer epub-publisher { ... }` block.
+pub fn sanitize_stylesheet(raw_css: &str) -> String {
+    sanitize_stylesheets([raw_css])
 }
 
 /// Sanitize an inline `style="..."` attribute value using the same allowlist & `!important` stripping.
@@ -130,7 +162,7 @@ fn scope_selector_list<'i>(list: &SelectorList<'i>) -> Option<SelectorList<'i>> 
 }
 
 fn scope_selector<'i>(sel: &Selector<'i>) -> Option<Selector<'i>> {
-    let (mut compounds, mut combinators) = split_parse_order(sel)?;
+    let (mut compounds, mut combinators) = split_parse_order(sel, false)?;
 
     // Strip leading `html` / `body` compounds (e.g. `body p` -> `.lecto-reader-article p`).
     // Standalone `body {}` or `html {}` is dropped so publisher page margins/resets never hit the article shell.
@@ -180,7 +212,10 @@ fn is_root_element_compound(compound: &[Component<'_>]) -> bool {
         })
 }
 
-fn split_parse_order<'i>(sel: &Selector<'i>) -> Option<(Vec<Vec<Component<'i>>>, Vec<Combinator>)> {
+fn split_parse_order<'i>(
+    sel: &Selector<'i>,
+    in_nested: bool,
+) -> Option<(Vec<Vec<Component<'i>>>, Vec<Combinator>)> {
     let raw_compounds: Vec<&[Component<'i>]> = sel
         .iter_raw_match_order()
         .as_slice()
@@ -193,6 +228,15 @@ fn split_parse_order<'i>(sel: &Selector<'i>) -> Option<(Vec<Vec<Component<'i>>>,
         .filter_map(|c| c.as_combinator())
         .collect();
 
+    // Reject sibling (`+`, `~`) and shadow combinators because bilingual `.lecto-pair` wrapping
+    // changes sibling adjacency between leaf blocks.
+    if combinators
+        .iter()
+        .any(|c| !matches!(c, Combinator::Descendant | Combinator::Child | Combinator::PseudoElement))
+    {
+        return None;
+    }
+
     let mut compounds = Vec::with_capacity(raw_compounds.len());
     for raw in raw_compounds {
         let mut rewritten = Vec::with_capacity(raw.len());
@@ -204,13 +248,34 @@ fn split_parse_order<'i>(sel: &Selector<'i>) -> Option<(Vec<Vec<Component<'i>>>,
         if rewritten.is_empty() {
             return None;
         }
+
+        // Prevent unqualified `div` selectors (e.g. `blockquote div`) from matching Lecto's
+        // injected `.lecto-pair` / `.lecto-orig` / `.lecto-tr` wrapper `<div>`s.
+        let has_div_tag = rewritten.iter().any(|c| {
+            matches!(c, Component::LocalName(ln) if ln.lower_name.0.eq_ignore_ascii_case("div"))
+        });
+        let has_class_or_id = rewritten
+            .iter()
+            .any(|c| matches!(c, Component::Class(_) | Component::ID(_)));
+        if has_div_tag && !has_class_or_id {
+            if in_nested {
+                return None;
+            }
+            let exclusions: Vec<Selector<'i>> = LECTO_WRAPPER_CLASSES
+                .iter()
+                .map(|&cls| Selector::from(Component::Class(Ident(cls.into()))))
+                .collect();
+            rewritten.push(Component::Negation(exclusions.into_boxed_slice()));
+        }
+
         compounds.push(rewritten);
     }
     Some((compounds, combinators))
 }
 
-/// Returns `Ok(Some(c))` to keep/rewrite, `Ok(None)` to drop a benign namespace marker,
-/// or `None` (outer Option) to reject the entire selector.
+/// Strict selector component allowlist.
+/// Returns `Some(Some(c))` to keep/rewrite, `Some(None)` to drop a benign namespace marker,
+/// or `None` to reject the entire selector.
 fn rewrite_component<'i>(comp: &Component<'i>) -> Option<Option<Component<'i>>> {
     match comp {
         // Drop namespace qualifiers because `@namespace` rules are stripped.
@@ -219,29 +284,17 @@ fn rewrite_component<'i>(comp: &Component<'i>) -> Option<Option<Component<'i>>> 
         | Component::DefaultNamespace(_)
         | Component::Namespace(_, _) => Some(None),
 
-        // Reject global/shadow/nesting selectors that could escape or conflict.
-        Component::ExplicitUniversalType
-        | Component::Root
-        | Component::Scope
-        | Component::Host(_)
-        | Component::Slotted(_)
-        | Component::Part(_)
-        | Component::Nesting => None,
-
-        // Reject attribute selectors matching `class`, `style`, or `data-lecto-*`.
-        Component::AttributeInNoNamespaceExists { local_name_lower, .. }
-        | Component::AttributeInNoNamespace { local_name: local_name_lower, .. } => {
-            let n = local_name_lower.0.as_ref();
-            if n.eq_ignore_ascii_case("class")
-                || n.eq_ignore_ascii_case("style")
-                || n.to_ascii_lowercase().starts_with("data-lecto")
-            {
-                None
-            } else {
-                Some(Some(comp.clone()))
+        Component::LocalName(ln) => {
+            let tag = ln.lower_name.0.to_ascii_lowercase();
+            if super::is_dropped_subtree_tag(&tag) {
+                return None;
             }
+            Some(Some(comp.clone()))
         }
-        Component::AttributeOther(_) => None,
+
+        Component::ID(ident) => {
+            (!ident.0.is_empty() && ident.0.len() <= 128).then(|| Some(comp.clone()))
+        }
 
         Component::Class(ident) => {
             if !is_safe_class_token(ident.0.as_ref()) {
@@ -251,15 +304,25 @@ fn rewrite_component<'i>(comp: &Component<'i>) -> Option<Option<Component<'i>>> 
             Some(Some(Component::Class(Ident(prefixed.into()))))
         }
 
+        Component::Empty => Some(Some(Component::Empty)),
+
+        Component::NonTSPseudoClass(PseudoClass::Lang { .. } | PseudoClass::Dir { .. }) => {
+            Some(Some(comp.clone()))
+        }
+
+        Component::PseudoElement(PseudoElement::FirstLetter | PseudoElement::FirstLine) => {
+            Some(Some(comp.clone()))
+        }
+
         Component::Negation(list) => Some(Some(Component::Negation(rewrite_nested_selectors(list)?))),
         Component::Is(list) => Some(Some(Component::Is(rewrite_nested_selectors(list)?))),
         Component::Where(list) => Some(Some(Component::Where(rewrite_nested_selectors(list)?))),
-        Component::Has(list) => Some(Some(Component::Has(rewrite_nested_selectors(list)?))),
         Component::Any(vp, list) => Some(Some(Component::Any(*vp, rewrite_nested_selectors(list)?))),
 
-        // Keep tag names, IDs, structural pseudo-classes (:first-child, :nth-child, :empty, etc.),
-        // and standard pseudo-elements (::first-letter, ::first-line).
-        other => Some(Some(other.clone())),
+        // Reject everything else: `*`, `:root`, `:host`, `:has()`, `[attr]`, `:first-child` /
+        // `:nth-child` / `:nth-child(of ...)` (which misfire once blocks are wrapped in
+        // `.lecto-pair > .lecto-orig`), `::highlight()`, and custom functional pseudos.
+        _ => None,
     }
 }
 
@@ -267,7 +330,7 @@ fn rewrite_nested_selectors<'i>(list: &[Selector<'i>]) -> Option<Box<[Selector<'
     let rewritten: Vec<Selector<'i>> = list
         .iter()
         .filter_map(|sel| {
-            let (compounds, combinators) = split_parse_order(sel)?;
+            let (compounds, combinators) = split_parse_order(sel, true)?;
             let mut out = Vec::new();
             for (idx, compound) in compounds.into_iter().enumerate() {
                 out.extend(compound);
@@ -311,10 +374,14 @@ fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
         | Property::TextTransform(_)
         | Property::TextAlign(_)
         | Property::WhiteSpace(_)
-        | Property::ListStyleType(_)
         | Property::ListStylePosition(_)) => out.push(p),
 
-        Property::ListStyle(ls) => {
+        // Only allow `none` and predefined counter keywords (blocks `symbols(url(...))`).
+        Property::ListStyleType(lst) if is_safe_list_style_type(&lst) => {
+            out.push(Property::ListStyleType(lst));
+        }
+
+        Property::ListStyle(ls) if is_safe_list_style_type(&ls.list_style_type) => {
             out.push(Property::ListStyleType(ls.list_style_type));
             out.push(Property::ListStylePosition(ls.position));
             // `ls.image` intentionally dropped to block `url(...)`.
@@ -392,16 +459,20 @@ fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
         }
 
         // Borders: keep width (clamped <= 4px) + style, strip hardcoded colors so theme hairline color applies.
+        // Explicit `transparent` borders become `none` so spacer/borderless-table borders do not turn visible.
         Property::Border(b) => {
-            if let Some(w) = clamp_border_width(b.width) {
+            let style = if is_transparent_color(&b.color) { LineStyle::None } else { b.style };
+            if style != LineStyle::None
+                && let Some(w) = clamp_border_width(b.width)
+            {
                 out.push(Property::BorderWidth(BorderWidth { top: w.clone(), right: w.clone(), bottom: w.clone(), left: w }));
             }
-            out.push(Property::BorderStyle(BorderStyle { top: b.style, right: b.style, bottom: b.style, left: b.style }));
+            out.push(Property::BorderStyle(BorderStyle { top: style, right: style, bottom: style, left: style }));
         }
-        Property::BorderTop(b) => emit_border_side(b.width, b.style, Property::BorderTopWidth, Property::BorderTopStyle, out),
-        Property::BorderBottom(b) => emit_border_side(b.width, b.style, Property::BorderBottomWidth, Property::BorderBottomStyle, out),
-        Property::BorderLeft(b) => emit_border_side(b.width, b.style, Property::BorderLeftWidth, Property::BorderLeftStyle, out),
-        Property::BorderRight(b) => emit_border_side(b.width, b.style, Property::BorderRightWidth, Property::BorderRightStyle, out),
+        Property::BorderTop(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderTopWidth, Property::BorderTopStyle, out),
+        Property::BorderBottom(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderBottomWidth, Property::BorderBottomStyle, out),
+        Property::BorderLeft(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderLeftWidth, Property::BorderLeftStyle, out),
+        Property::BorderRight(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderRightWidth, Property::BorderRightStyle, out),
         Property::BorderTopWidth(w) => if let Some(c) = clamp_border_width(w) { out.push(Property::BorderTopWidth(c)); }
         Property::BorderBottomWidth(w) => if let Some(c) = clamp_border_width(w) { out.push(Property::BorderBottomWidth(c)); }
         Property::BorderLeftWidth(w) => if let Some(c) = clamp_border_width(w) { out.push(Property::BorderLeftWidth(c)); }
@@ -428,17 +499,29 @@ fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
     }
 }
 
+fn is_safe_list_style_type(lst: &ListStyleType<'_>) -> bool {
+    matches!(lst, ListStyleType::None | ListStyleType::CounterStyle(CounterStyle::Predefined(_)))
+}
+
+fn is_transparent_color(color: &CssColor) -> bool {
+    matches!(color, CssColor::RGBA(rgba) if rgba.alpha == 0)
+}
+
 fn emit_border_side<'i>(
     width: BorderSideWidth,
     style: LineStyle,
+    color: &CssColor,
     make_width: fn(BorderSideWidth) -> Property<'i>,
     make_style: fn(LineStyle) -> Property<'i>,
     out: &mut Vec<Property<'i>>,
 ) {
-    if let Some(w) = clamp_border_width(width) {
+    let effective_style = if is_transparent_color(color) { LineStyle::None } else { style };
+    if effective_style != LineStyle::None
+        && let Some(w) = clamp_border_width(width)
+    {
         out.push(make_width(w));
     }
-    out.push(make_style(style));
+    out.push(make_style(effective_style));
 }
 
 fn clamp_border_width(w: BorderSideWidth) -> Option<BorderSideWidth> {
@@ -679,5 +762,61 @@ mod tests {
         }
 
         assert!(sanitize_inline_style("color: red; background: url(x.png); position: fixed").is_none());
+        assert!(sanitize_inline_style(r#"list-style: symbols(cyclic url("https://evil.test/px.gif"))"#).is_none());
+    }
+
+    #[test]
+    fn blocks_symbols_url_structural_pseudos_and_protects_lecto_wrappers() {
+        let raw = r#"
+            ul.roman { list-style-type: lower-roman; }
+            ul.track { list-style-type: symbols(cyclic url("https://evil.test/px.gif")); }
+            div:nth-child(1n of .lecto-tr[data-lecto-tr="1"]) { font-size: 2em; }
+            .chapter > p:first-of-type { font-variant: small-caps; }
+            .chapter p:first-child::first-letter { font-size: 2em; }
+            h2 + p { font-weight: bold; }
+            p[data-lecto-block] { font-style: italic; }
+            button { font-weight: bold; }
+            ::highlight(lecto-hl-yellow) { text-decoration: line-through; }
+            blockquote div { font-style: italic; }
+            div.quote { text-align: center; }
+            p:not(div) { font-weight: bold; }
+            td.clean { border: 2px solid transparent; border-top: 1px solid rgba(0, 0, 0, 0); }
+        "#;
+
+        let out = sanitize_stylesheet(raw);
+        assert!(out.contains("ul.epub-roman{list-style-type:lower-roman}"));
+        assert!(out.contains("div.epub-quote{text-align:center}"));
+        assert!(out.contains(
+            "blockquote div:not(.lecto-pair,.lecto-child-pair,.lecto-orig,.lecto-tr,.lecto-inline-notes){font-style:italic}"
+        ));
+        assert!(out.contains("td.epub-clean{border-style:none}") || out.contains("border-top-style:none"));
+
+        for banned in [
+            "evil.test",
+            "symbols(",
+            "url(",
+            "nth-child",
+            "first-of-type",
+            "first-child",
+            "h2",
+            "data-lecto-block",
+            "button",
+            "highlight",
+            ":not(div)",
+            "2px",
+        ] {
+            assert!(!out.contains(banned), "leaked `{banned}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn isolates_multiple_stylesheets_across_malformed_xml_or_comments() {
+        let xpgt = "<?xml version=\"1.0\"?>\n<ade:template xmlns=\"http://www.w3.org/1999/xhtml\"></ade:template>";
+        let unclosed_comment = ".ok1 { font-weight: bold; } /* unclosed comment at EOF";
+        let next_sheet = ".ok2 { font-style: italic; }";
+
+        let out = sanitize_stylesheets([xpgt, unclosed_comment, next_sheet]);
+        assert!(out.contains(".lecto-reader-article .epub-ok1"));
+        assert!(out.contains(".lecto-reader-article .epub-ok2"));
     }
 }
