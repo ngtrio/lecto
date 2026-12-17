@@ -12,6 +12,10 @@
   text-rendering: optimizeLegibility;
 }
 
+.lecto-reader-root[data-margin="narrow"] { --r-mobile-px: 14px; }
+.lecto-reader-root[data-margin="medium"] { --r-mobile-px: 20px; }
+.lecto-reader-root[data-margin="wide"] { --r-mobile-px: 28px; }
+
 .lecto-reader-scroller {
   position: relative;
   width: 100%;
@@ -21,7 +25,7 @@
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   scroll-behavior: auto;
-  padding: 52px 24px 128px;
+  padding: calc(env(safe-area-inset-top, 0px) + 64px) var(--r-mobile-px, 20px) calc(env(safe-area-inset-bottom, 0px) + 128px);
   box-sizing: border-box;
 }
 
@@ -82,6 +86,11 @@
 .lecto-reader-article h4,
 .lecto-reader-article h5,
 .lecto-reader-article h6 { font-size: 1.06em; line-height: 1.42; margin: 1.1em 0 0.42em; }
+@media (max-width: 639px) {
+  .lecto-reader-article h1 { font-size: 1.68em; line-height: 1.2; }
+  .lecto-reader-article h2 { font-size: 1.36em; line-height: 1.28; }
+  .lecto-reader-article h3 { font-size: 1.15em; }
+}
 
 .lecto-reader-article p {
   margin: 0 0 1.02em;
@@ -144,6 +153,17 @@
   font-weight: 500;
   cursor: pointer;
 }
+@media (pointer: coarse) {
+  .lecto-reader-article a[data-lecto-noteref] {
+    position: relative;
+    padding: 0.2em 0.44em;
+  }
+  .lecto-reader-article a[data-lecto-noteref]::before {
+    content: "";
+    position: absolute;
+    inset: -8px -6px;
+  }
+}
 
 .lecto-reader-article pre {
   margin: 1.15em 0;
@@ -152,6 +172,7 @@
   background: var(--r-subtle);
   border: 1px solid var(--r-hairline);
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   font-family: var(--r-font-mono);
   font-size: 0.83em;
   line-height: 1.58;
@@ -162,11 +183,13 @@
   padding: 0.12em 0.32em;
   border-radius: 3px;
   background: var(--r-subtle);
+  overflow-wrap: anywhere;
 }
 .lecto-reader-article pre code {
   padding: 0;
   background: transparent;
   font-size: 1em;
+  overflow-wrap: normal;
 }
 
 .lecto-reader-article figure {
@@ -203,6 +226,7 @@
   display: block;
   width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border-collapse: collapse;
   margin: 1.25em 0;
   font-size: 0.9em;
@@ -249,6 +273,12 @@
   margin: 0 -14px 0.85em;
   transition: opacity 220ms ease, background-color 200ms ease;
 }
+@media (max-width: 767px) {
+  .lecto-pair {
+    padding: 6px 8px;
+    margin: 0 -8px 0.85em;
+  }
+}
 .lecto-orig > :last-child {
   margin-bottom: 0;
 }
@@ -272,8 +302,10 @@
   transition: opacity 180ms ease;
   pointer-events: none;
 }
-.lecto-pair:hover::after {
-  opacity: 0.72;
+@media (hover: hover) {
+  .lecto-pair:hover::after {
+    opacity: 0.72;
+  }
 }
 
 /* Optical Spotlight Focus Lens */
@@ -292,6 +324,7 @@
   display: none;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
   font-family: var(--r-font-tr);
   font-weight: 400;
   font-style: normal;
@@ -329,11 +362,18 @@
 .lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-child-pair > .lecto-tr[data-has-text="1"] {
   filter: blur(3.4px);
   opacity: 0.34;
+  cursor: pointer;
   transition: filter 250ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
 }
-.lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-pair:hover > .lecto-tr[data-has-text="1"],
-.lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-child-pair:hover > .lecto-tr[data-has-text="1"],
-.lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-pair[data-unveiled="1"] > .lecto-tr[data-has-text="1"] {
+@media (hover: hover) {
+  .lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-pair:hover > .lecto-tr[data-has-text="1"],
+  .lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-child-pair:hover > .lecto-tr[data-has-text="1"] {
+    filter: blur(0px);
+    opacity: 0.96;
+  }
+}
+.lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-pair[data-unveiled="1"] > .lecto-tr[data-has-text="1"],
+.lecto-reader-root[data-veil="1"][data-mode="dual"] .lecto-child-pair[data-unveiled="1"] > .lecto-tr[data-has-text="1"] {
   filter: blur(0px);
   opacity: 0.96;
 }
@@ -423,6 +463,7 @@
   gap: 6px;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .lecto-inline-note-item {
   display: flex;
@@ -441,9 +482,11 @@
   text-align: left;
   transition: background-color 140ms ease, color 140ms ease;
 }
-.lecto-inline-note-item:hover {
-  background: color-mix(in srgb, var(--r-subtle) 88%, transparent);
-  color: var(--r-ink);
+@media (hover: hover) {
+  .lecto-inline-note-item:hover {
+    background: color-mix(in srgb, var(--r-subtle) 88%, transparent);
+    color: var(--r-ink);
+  }
 }
 .lecto-inline-note-tag {
   flex-shrink: 0;

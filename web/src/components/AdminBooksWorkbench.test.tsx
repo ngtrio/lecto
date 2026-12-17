@@ -125,4 +125,43 @@ describe('AdminBooksWorkbench unified workbench + proof snapshot', () => {
 
     await act(async () => { root.unmount(); });
   });
+
+  it('toggles the mobile books/chapters drawer open and closes it on chapter pick or Escape', async () => {
+    vi.spyOn(api, 'adminGetBookWorkbench').mockResolvedValue(makeWorkbench(true));
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: false, retry: false } },
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <AdminBooksWorkbench books={[BOOK]} aiReady onEditBook={vi.fn()} onDeleteBook={vi.fn()} onOpenAiTab={vi.fn()} />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    const aside = host.querySelector<HTMLElement>('aside[aria-label="书籍与章节列表"]')!;
+    expect(aside.className).toContain('hidden');
+
+    const openBtn = host.querySelector<HTMLButtonElement>('button[aria-label="打开书目与章节抽屉"]')!;
+    await act(async () => { openBtn.click(); });
+    expect(aside.className).toContain('fixed');
+    expect(aside.className).not.toMatch(/\bhidden\b/);
+
+    // Escape closes the mobile drawer
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(aside.className).toContain('hidden');
+
+    // Re-open and tap a chapter -> drawer closes automatically
+    await act(async () => { openBtn.click(); });
+    const chBtn = Array.from(aside.querySelectorAll('button')).find((b) => b.textContent?.includes('Prices'))!;
+    await act(async () => { chBtn.click(); });
+    expect(aside.className).toContain('hidden');
+
+    await act(async () => { root.unmount(); });
+  });
 });

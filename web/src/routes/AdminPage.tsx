@@ -20,7 +20,7 @@ type MetaKey = keyof typeof EMPTY_META;
 const META_ROWS: { cols?: string; fields: [MetaKey, string, string?, string?][] }[] = [
   { fields: [['title', '书名']] },
   { cols: 'grid grid-cols-1 gap-3 sm:grid-cols-3', fields: [['authors', '作者', 'sm:col-span-2'], ['language', '语言码', undefined, 'en / zh-CN']] },
-  { cols: 'grid grid-cols-2 gap-3', fields: [['publisher', '出版社'], ['isbn', 'ISBN']] },
+  { cols: 'grid grid-cols-1 gap-3 sm:grid-cols-2', fields: [['publisher', '出版社'], ['isbn', 'ISBN']] },
 ];
 
 const EMPTY_USER = { username: '', display_name: '', password: '' };
@@ -123,42 +123,44 @@ export function AdminPage() {
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <header className="flex h-[38px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={() => navigate({ to: '/' })}
-            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <ArrowLeft className="h-3 w-3" /> 返回阅读前台
-          </button>
-          <span className="hidden h-3 w-px bg-[var(--border-strong)] sm:inline-block" />
-          <span className="font-editorial hidden truncate text-[13px] font-semibold sm:inline">Lecto 管理后台</span>
-        </div>
-
-        <nav className="flex items-center gap-0.5">
-          {([['books', '书籍与翻译'], ['ai', '全局 AI'], ['users', '家庭成员']] as const).map(([key, label]) => (
+      <header className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] pt-[env(safe-area-inset-top)]">
+        <div className="flex min-h-[44px] items-center justify-between gap-2 px-2.5 sm:h-[38px] sm:min-h-0 sm:gap-3 sm:px-3">
+          <div className="flex min-w-0 shrink-0 items-center gap-2">
             <button
-              key={key}
               type="button"
-              onClick={() => navigate({ search: { tab: key } })}
-              className={`rounded px-2.5 py-0.5 text-[11.5px] transition ${
-                activeTab === key
-                  ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
-                  : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]'
-              }`}
+              onClick={() => navigate({ to: '/' })}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] sm:px-1.5 sm:py-0.5 sm:text-[11.5px]"
             >
-              {label}
+              <ArrowLeft className="h-3.5 w-3.5 sm:h-3 sm:w-3" /> <span className="hidden sm:inline">返回阅读前台</span><span className="sm:hidden">书库</span>
             </button>
-          ))}
-        </nav>
+            <span className="hidden h-3 w-px bg-[var(--border-strong)] sm:inline-block" />
+            <span className="font-editorial hidden truncate text-[13px] font-semibold sm:inline">Lecto 管理后台</span>
+          </div>
 
-        <div className="hidden shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)] lg:block">
-          全站 {allBooks.length} 本 · 原文件只读
+          <nav className="no-scrollbar flex min-w-0 items-center gap-0.5 overflow-x-auto">
+            {([['books', '书籍与翻译'], ['ai', '全局 AI'], ['users', '家庭成员']] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => navigate({ search: { tab: key } })}
+                className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1.5 text-[12px] transition sm:py-0.5 sm:text-[11.5px] ${
+                  activeTab === key
+                    ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="hidden shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)] lg:block">
+            全站 {allBooks.length} 本 · 原文件只读
+          </div>
         </div>
       </header>
 
-      <main className={activeTab === 'books' ? 'min-h-0 flex-1 overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto p-6 lg:p-8'}>
+      <main className={activeTab === 'books' ? 'min-h-0 flex-1 overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto p-3.5 pb-[calc(env(safe-area-inset-bottom)+36px)] sm:p-6 lg:p-8'}>
         {activeTab === 'books' && (
           <AdminBooksWorkbench
             books={allBooks}
@@ -170,7 +172,7 @@ export function AdminPage() {
         )}
 
         {activeTab === 'ai' && (
-          <section className="mx-auto max-w-[700px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs">
+          <section className="mx-auto max-w-[700px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-6">
             <div className="mb-5 flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h1 className="font-editorial text-[20px] font-semibold">全局 OpenAI-Compatible AI 接口配置</h1>
@@ -191,13 +193,13 @@ export function AdminPage() {
         )}
 
         {activeTab === 'users' && (
-          <section className="mx-auto max-w-[720px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs">
+          <section className="mx-auto max-w-[720px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-6">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="font-editorial text-[20px] font-semibold">家庭成员管理</h1>
                 <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">公开注册已关闭；成员仅见纯净阅读前台，个人进度、划线与书架严格隔离。</p>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button type="button" onClick={() => setNewUserOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)]">
                   <UserPlus className="h-3.5 w-3.5" /> 直接创建
                 </button>
@@ -209,7 +211,7 @@ export function AdminPage() {
 
             {inviteUrl && (
               <div className="mb-4 flex items-center justify-between gap-2 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-[12.5px]">
-                <code className="truncate">{inviteUrl}</code>
+                <code className="min-w-0 truncate">{inviteUrl}</code>
                 <button type="button" onClick={() => { copyInvite(inviteUrl); pushToast('邀请链接已复制'); }} className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12px] font-medium text-[#FFFBF7]">
                   <Copy className="h-3 w-3" /> 复制
                 </button>
@@ -230,9 +232,9 @@ export function AdminPage() {
 
             <div className="divide-y divide-[var(--border-hairline)]">
               {users.map((u) => (
-                <div key={u.id} className="flex items-center justify-between py-3">
-                  <div>
-                    <div className="flex items-center gap-2 text-[13.5px] font-medium">
+                <div key={u.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-medium sm:gap-2">
                       <span>{u.display_name}</span>
                       <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]">{u.role}</span>
                       {!u.is_active && <span className="rounded-full bg-[var(--danger-soft)] px-2 py-0.5 text-[11px] text-[var(--danger)]">已停用</span>}
@@ -240,7 +242,7 @@ export function AdminPage() {
                     <div className="mt-0.5 text-[12px] text-[var(--ink-muted)]">@{u.username} · 加入于 {new Date(u.created_at).toLocaleDateString()}</div>
                   </div>
                   {u.role !== 'admin' && (
-                    <button type="button" onClick={() => toggleUserActiveMut.mutate({ id: u.id, is_active: !u.is_active })} className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-[12px] hover:bg-[var(--bg-subtle)]">
+                    <button type="button" onClick={() => toggleUserActiveMut.mutate({ id: u.id, is_active: !u.is_active })} className="shrink-0 rounded-md border border-[var(--border-hairline)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--bg-subtle)] sm:py-1">
                       {u.is_active ? '停用账号' : '重新启用'}
                     </button>
                   )}
