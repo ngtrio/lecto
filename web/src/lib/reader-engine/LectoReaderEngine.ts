@@ -434,7 +434,7 @@ export class LectoReaderEngine {
     this.clearSelection();
 
     // Mount sanitized chapter styles + HTML and attach non-destructive bilingual wrappers
-    this.publisherStyleEl.textContent = chapter.css ?? '';
+    this.publisherStyleEl.textContent = chapter.css;
     this.articleEl.innerHTML = chapter.html;
     this.mountBilingualWrappers();
     this.indexUnitStats(chapter);

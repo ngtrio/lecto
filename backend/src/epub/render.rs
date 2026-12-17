@@ -199,68 +199,19 @@ fn is_css_mime_attr(mime: Option<&str>) -> bool {
     }
 }
 
-/// Extract OPF-relative hrefs of CSS `<link rel="stylesheet">` tags (ignoring `.xpgt` XML templates, etc.).
-pub(super) fn extract_linked_stylesheet_hrefs_from_doc(doc: &Html, chapter_href: &str) -> Vec<String> {
-    let chapter_dir = dir_prefix(&normalize_rel_href(chapter_href));
-    let link_sel = Selector::parse("link[href]").unwrap();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for el in doc.select(&link_sel) {
-        let rel = el.value().attr("rel").unwrap_or("");
-        let is_sheet = rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
-            && !rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("alternate"));
-        if !is_sheet
-            || is_print_only_media(el.value().attr("media"))
-            || !is_css_mime_attr(el.value().attr("type"))
-        {
-            continue;
-        }
-        let Some(raw) = el.value().attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if raw.contains(':') || raw.to_ascii_lowercase().ends_with(".xpgt") {
-            continue;
-        }
-        let resolved = join_rel_href(&chapter_dir, raw);
-        let clean = resolved.split('#').next().unwrap_or(&resolved).to_string();
-        if !clean.is_empty() && seen.insert(clean.clone()) {
-            out.push(clean);
-        }
-    }
-    out
-}
-
 /// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
-/// and stamp `data-lecto-block` on exactly the blocks `extract_blocks_from_html` returns.
-pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href: &str) -> RenderedChapter {
-    let doc = Html::parse_document(html_str);
-    sanitize_and_annotate_doc_with_css(&doc, html_str.len(), &[], book_id, chapter_href)
-}
-
-pub(super) fn sanitize_and_annotate_doc_with_css(
-    doc: &Html,
-    size_hint: usize,
-    linked_stylesheets: &[String],
+/// sanitize linked + inline stylesheets, and stamp `data-lecto-block` on every extracted block.
+pub fn sanitize_and_annotate_chapter(
+    html_str: &str,
     book_id: &str,
     chapter_href: &str,
+    load_stylesheet: impl FnMut(&str) -> Option<String>,
 ) -> RenderedChapter {
+    let doc = Html::parse_document(html_str);
     let chapter_norm = normalize_rel_href(chapter_href);
-    let root = chapter_root(doc);
+    let root = chapter_root(&doc);
     let blocks = collect_blocks(root);
-
-    // Sanitize each linked stylesheet + chapter `<style>` block independently via lightningcss AST.
-    let style_sel = Selector::parse("style").unwrap();
-    let inline_style_blocks: Vec<String> = doc
-        .select(&style_sel)
-        .filter(|el| !is_print_only_media(el.value().attr("media")) && is_css_mime_attr(el.value().attr("type")))
-        .map(|el| el.text().collect::<String>())
-        .collect();
-    let css = css::sanitize_stylesheets(
-        linked_stylesheets
-            .iter()
-            .map(String::as_str)
-            .chain(inline_style_blocks.iter().map(String::as_str)),
-    );
+    let css = collect_and_sanitize_chapter_css(&doc, &chapter_norm, load_stylesheet);
 
     // Pass 1: discover footnote/endnote elements with IDs so `<a href="#fn1">` can be tagged `data-lecto-noteref`.
     let mut footnote_ids = HashSet::new();
@@ -280,7 +231,7 @@ pub(super) fn sanitize_and_annotate_doc_with_css(
 
     // Pass 2: serialize chapter body with strict allowlist + `data-lecto-block`.
     let mut ctx = SanitizeCtx { footnote_ids, pending_blocks: &blocks, ..SanitizeCtx::new(book_id, &chapter_norm) };
-    let mut html = String::with_capacity(size_hint);
+    let mut html = String::with_capacity(html_str.len());
     serialize_children(root, &mut ctx, &mut html, ForeignNs::Html);
     debug_assert!(ctx.pending_blocks.is_empty(), "serializer skipped a translatable block");
 
@@ -293,6 +244,52 @@ pub(super) fn sanitize_and_annotate_doc_with_css(
         .collect();
 
     RenderedChapter { html, css, blocks, footnotes, total_units, unit }
+}
+
+fn collect_and_sanitize_chapter_css(
+    doc: &Html,
+    chapter_norm: &str,
+    mut load_stylesheet: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let chapter_dir = dir_prefix(chapter_norm);
+    let link_sel = Selector::parse("link[href]").unwrap();
+    let style_sel = Selector::parse("style").unwrap();
+    let mut seen = HashSet::new();
+    let mut sheets = Vec::new();
+
+    for el in doc.select(&link_sel) {
+        let rel = el.value().attr("rel").unwrap_or("");
+        let is_sheet = rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
+            && !rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("alternate"));
+        if !is_sheet
+            || is_print_only_media(el.value().attr("media"))
+            || !is_css_mime_attr(el.value().attr("type"))
+        {
+            continue;
+        }
+        let Some(raw) = el.value().attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if raw.contains(':') || raw.to_ascii_lowercase().ends_with(".xpgt") {
+            continue;
+        }
+        let resolved = join_rel_href(&chapter_dir, raw);
+        let clean = resolved.split('#').next().unwrap_or(&resolved);
+        if !clean.is_empty()
+            && seen.insert(clean.to_string())
+            && let Some(sheet) = load_stylesheet(clean)
+        {
+            sheets.push(sheet);
+        }
+    }
+
+    for el in doc.select(&style_sel) {
+        if !is_print_only_media(el.value().attr("media")) && is_css_mime_attr(el.value().attr("type")) {
+            sheets.push(el.text().collect());
+        }
+    }
+
+    css::sanitize_stylesheets(sheets.iter().map(String::as_str))
 }
 
 fn is_footnote_element(el: &ElementRef<'_>) -> bool {
@@ -498,14 +495,19 @@ fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>
 }
 
 fn serialize_prefixed_classes(raw: &str, out: &mut String) {
-    let prefixed: Vec<String> = raw
-        .split_whitespace()
-        .filter(|tok| css::is_safe_class_token(tok))
-        .map(|tok| format!("{}{tok}", css::EPUB_CLASS_PREFIX))
-        .collect();
-    if !prefixed.is_empty() {
-        write_attr("class", &prefixed.join(" "), out);
+    let mut tokens = raw.split_whitespace().filter(|t| css::is_safe_class_token(t)).peekable();
+    if tokens.peek().is_none() {
+        return;
     }
+    out.push_str(" class=\"");
+    for (i, tok) in tokens.enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(css::EPUB_CLASS_PREFIX);
+        out.push_str(tok);
+    }
+    out.push('"');
 }
 
 fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
@@ -657,7 +659,7 @@ mod tests {
         </html>"##;
 
         let extracted = extract_blocks_from_html(html);
-        let out = sanitize_and_annotate_chapter(html, "book-1", "Text/ch01.xhtml");
+        let out = sanitize_and_annotate_chapter(html, "book-1", "Text/ch01.xhtml", |_| None);
 
         assert_eq!(out.blocks.len(), extracted.len());
         for b in &extracted {
@@ -677,7 +679,7 @@ mod tests {
         assert!(sanitized.contains("data-lecto-noteref=\"fn1\""));
         assert!(sanitized.contains("src=\"/api/v1/books/book-1/assets/Images/fig%201.png\""));
         assert!(sanitized.contains("href=\"/api/v1/books/book-1/assets/Images/cover.jpg\""));
-        assert!(sanitized.contains("viewBox=\"10 10 100 100\"") || sanitized.contains("viewBox=\"0 0 100 100\""));
+        assert!(sanitized.contains("viewBox=\"0 0 100 100\""));
     }
 
     #[test]
@@ -701,12 +703,12 @@ mod tests {
           </body>
         </html>"##;
 
-        let doc = Html::parse_document(html);
-        let hrefs = extract_linked_stylesheet_hrefs_from_doc(&doc, "Text/ch01.xhtml");
-        assert_eq!(hrefs, vec!["Styles/book.css"]);
-
-        let linked = vec![".lead { font-size: 1.4em; margin-left: 2em; background: yellow; }".to_string()];
-        let out = sanitize_and_annotate_doc_with_css(&doc, html.len(), &linked, "b1", "Text/ch01.xhtml");
+        let mut loaded_hrefs = Vec::new();
+        let out = sanitize_and_annotate_chapter(html, "b1", "Text/ch01.xhtml", |href| {
+            loaded_hrefs.push(href.to_string());
+            Some(".lead { font-size: 1.4em; margin-left: 2em; background: yellow; }".into())
+        });
+        assert_eq!(loaded_hrefs, vec!["Styles/book.css"]);
 
         assert_eq!(out.blocks.len(), 1); // MathML excluded from translatable blocks
         assert!(out.html.contains("class=\"epub-sub epub-lead\""));

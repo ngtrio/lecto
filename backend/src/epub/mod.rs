@@ -1,7 +1,7 @@
 //! Pure read-only EPUB inspection, deterministic HTML5 TranslatableBlock extraction,
 //! sanitized chapter streaming, and zero-cost translation preflight.
 
-pub mod css;
+mod css;
 pub mod render;
 
 use std::collections::{HashMap, HashSet};
@@ -181,18 +181,16 @@ impl<R: Read + Seek> EpubArchive<R> {
             .position(|sp| sp.href == target_href)
             .ok_or_else(|| EpubError::MissingEntry(format!("章节不存在: {target_href}")))?;
         let raw_html = self.read_entry(&target_href)?;
-        let doc = Html::parse_document(&raw_html);
-        let linked_css: Vec<String> = render::extract_linked_stylesheet_hrefs_from_doc(&doc, &target_href)
-            .into_iter()
-            .filter_map(|href| self.read_entry(&href).ok())
-            .collect();
+        let body = render::sanitize_and_annotate_chapter(&raw_html, book_id, &target_href, |href| {
+            self.read_entry(href).ok()
+        });
         Ok(ChapterContent {
             section_index,
             section_count: spine.len(),
             title: spine[section_index].title.clone(),
             prev_href: section_index.checked_sub(1).map(|i| spine[i].href.clone()),
             next_href: spine.get(section_index + 1).map(|s| s.href.clone()),
-            body: render::sanitize_and_annotate_doc_with_css(&doc, raw_html.len(), &linked_css, book_id, &target_href),
+            body,
             spine_href: target_href,
         })
     }

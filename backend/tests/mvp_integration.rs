@@ -35,7 +35,7 @@ fn golden_block_extraction_matches_all_fixtures() {
             serde_json::from_str(&std::fs::read_to_string(fixtures_dir.join(format!("{stem}.expected.json"))).unwrap()).unwrap();
         assert_eq!(extract_blocks_from_html(&html), expected, "golden mismatch: {}", xhtml_path.display());
 
-        let out = sanitize_and_annotate_chapter(&html, "golden-book", "text/ch01.xhtml");
+        let out = sanitize_and_annotate_chapter(&html, "golden-book", "text/ch01.xhtml", |_| None);
         assert_eq!(out.blocks.len(), expected.len(), "sanitizer block count mismatch: {}", xhtml_path.display());
         for (m, e) in out.blocks.iter().zip(expected.iter()) {
             assert_eq!(m.block_index, e.block_index);
