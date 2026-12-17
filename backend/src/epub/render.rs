@@ -218,13 +218,7 @@ pub(super) fn extract_linked_stylesheet_hrefs_from_doc(doc: &Html, chapter_href:
         let Some(raw) = el.value().attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("data:")
-            || lower.starts_with("javascript:")
-            || lower.ends_with(".xpgt")
-        {
+        if raw.contains(':') || raw.to_ascii_lowercase().ends_with(".xpgt") {
             continue;
         }
         let resolved = join_rel_href(&chapter_dir, raw);
@@ -236,25 +230,11 @@ pub(super) fn extract_linked_stylesheet_hrefs_from_doc(doc: &Html, chapter_href:
     out
 }
 
-#[cfg(test)]
-pub(super) fn extract_linked_stylesheet_hrefs(html_str: &str, chapter_href: &str) -> Vec<String> {
-    extract_linked_stylesheet_hrefs_from_doc(&Html::parse_document(html_str), chapter_href)
-}
-
 /// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
 /// and stamp `data-lecto-block` on exactly the blocks `extract_blocks_from_html` returns.
 pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href: &str) -> RenderedChapter {
-    sanitize_and_annotate_chapter_with_css(html_str, &[], book_id, chapter_href)
-}
-
-pub fn sanitize_and_annotate_chapter_with_css(
-    html_str: &str,
-    linked_stylesheets: &[String],
-    book_id: &str,
-    chapter_href: &str,
-) -> RenderedChapter {
     let doc = Html::parse_document(html_str);
-    sanitize_and_annotate_doc_with_css(&doc, html_str.len(), linked_stylesheets, book_id, chapter_href)
+    sanitize_and_annotate_doc_with_css(&doc, html_str.len(), &[], book_id, chapter_href)
 }
 
 pub(super) fn sanitize_and_annotate_doc_with_css(
@@ -388,26 +368,11 @@ fn is_void_html_tag(tag: &str) -> bool {
 }
 
 fn extract_safe_align(el: &ElementRef<'_>) -> Option<&'static str> {
-    if let Some(align) = el.value().attr("align") {
-        match align.trim().to_ascii_lowercase().as_str() {
-            "center" => return Some("center"),
-            "right" => return Some("right"),
-            _ => {}
-        }
+    match el.value().attr("align")?.trim().to_ascii_lowercase().as_str() {
+        "center" => Some("center"),
+        "right" => Some("right"),
+        _ => None,
     }
-    let style = el.value().attr("style")?;
-    for decl in style.split(';') {
-        if let Some((prop, val)) = decl.split_once(':')
-            && prop.trim().eq_ignore_ascii_case("text-align")
-        {
-            match val.split('!').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
-                "center" => return Some("center"),
-                "right" | "end" => return Some("right"),
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 fn rewrite_image_src(raw: &str, ctx: &SanitizeCtx<'_, '_>) -> Option<String> {
@@ -683,7 +648,7 @@ mod tests {
           <body>
             <span epub:type="pagebreak" role="doc-pagebreak" id="pg12">Page 12</span>
             <h1 style="text-align: center; color: red" onclick="evil()">Chapter 1</h1>
-            <p>Read the <a href="#fn1" epub:type="noteref">note</a> and <a href="javascript:alert(2)">bad link</a>.</p>
+            <p align="right">Read the <a href="#fn1" epub:type="noteref">note</a> and <a href="javascript:alert(2)">bad link</a>.</p>
             <img src="../Images/fig 1.png" onerror="alert(3)" alt="Figure" />
             <svg viewBox="0 0 100 100"><image xlink:href="../Images/cover.jpg"/><script>evil()</script></svg>
             <iframe src="https://evil.test"></iframe>
@@ -707,7 +672,8 @@ mod tests {
             assert!(!sanitized.contains(banned), "leaked {banned}");
         }
         assert!(sanitized.contains("data-lecto-pagebreak=\"12\""));
-        assert!(sanitized.contains("data-lecto-align=\"center\""));
+        assert!(sanitized.contains("style=\"text-align:center\""));
+        assert!(sanitized.contains("data-lecto-align=\"right\""));
         assert!(sanitized.contains("data-lecto-noteref=\"fn1\""));
         assert!(sanitized.contains("src=\"/api/v1/books/book-1/assets/Images/fig%201.png\""));
         assert!(sanitized.contains("href=\"/api/v1/books/book-1/assets/Images/cover.jpg\""));
@@ -735,11 +701,12 @@ mod tests {
           </body>
         </html>"##;
 
-        let hrefs = extract_linked_stylesheet_hrefs(html, "Text/ch01.xhtml");
+        let doc = Html::parse_document(html);
+        let hrefs = extract_linked_stylesheet_hrefs_from_doc(&doc, "Text/ch01.xhtml");
         assert_eq!(hrefs, vec!["Styles/book.css"]);
 
         let linked = vec![".lead { font-size: 1.4em; margin-left: 2em; background: yellow; }".to_string()];
-        let out = sanitize_and_annotate_chapter_with_css(html, &linked, "b1", "Text/ch01.xhtml");
+        let out = sanitize_and_annotate_doc_with_css(&doc, html.len(), &linked, "b1", "Text/ch01.xhtml");
 
         assert_eq!(out.blocks.len(), 1); // MathML excluded from translatable blocks
         assert!(out.html.contains("class=\"epub-sub epub-lead\""));
