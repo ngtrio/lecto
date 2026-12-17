@@ -41,11 +41,6 @@ const BLOCK_MARKUP_OVERHEAD_TOKENS: usize = 8;
 const SLIDING_WINDOW_BLOCKS: usize = 5;
 const MAX_CACHED_PREFLIGHTS: usize = 32;
 const DEFAULT_TARGET_LANG: &str = "zh-CN";
-macro_rules! glossary_cols {
-    () => {
-        "id, source_term, target_term, note"
-    };
-}
 
 // ============================================================================
 // HTTP DTOs
@@ -214,12 +209,6 @@ struct JobRow {
     actual_input_tokens: i32,
     actual_output_tokens: i32,
     pause_reason: Option<String>,
-}
-
-macro_rules! job_cols {
-    () => {
-        "book_id, target_lang, status, total_chapters, completed_chapters, skipped_chapters_json, failed_blocks_count, actual_input_tokens, actual_output_tokens, pause_reason"
-    };
 }
 
 impl From<JobRow> for TranslationJobDto {
@@ -407,11 +396,9 @@ impl TranslationService {
 
     async fn background_worker_loop(self: Arc<Self>) {
         loop {
-            let next: Result<Option<JobRow>, _> = sqlx::query_as(concat!(
-                "SELECT ",
-                job_cols!(),
-                " FROM translation_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
-            ))
+            let next: Result<Option<JobRow>, _> = sqlx::query_as(
+                "SELECT * FROM translation_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
+            )
             .fetch_optional(&self.db)
             .await;
 
@@ -758,7 +745,7 @@ async fn load_cached_hashes_by_href(db: &DbPool, book_id: &str, target_lang: &st
 }
 
 async fn load_glossary_dtos(db: &DbPool, book_id: &str) -> AppResult<Vec<GlossaryEntryDto>> {
-    Ok(sqlx::query_as(concat!("SELECT ", glossary_cols!(), " FROM book_glossaries WHERE book_id = ? ORDER BY source_term ASC"))
+    Ok(sqlx::query_as("SELECT * FROM book_glossaries WHERE book_id = ? ORDER BY source_term ASC")
         .bind(book_id)
         .fetch_all(db)
         .await?)
@@ -779,11 +766,9 @@ pub async fn load_active_translation_jobs_map(
 ) -> AppResult<HashMap<String, BookTranslationProgressDto>> {
     if book_ids.is_empty() { return Ok(HashMap::new()); }
     let id_set: HashSet<&str> = book_ids.iter().map(String::as_str).collect();
-    let rows: Vec<JobRow> = sqlx::query_as(concat!(
-        "SELECT ",
-        job_cols!(),
-        " FROM translation_jobs WHERE status IN ('queued', 'running', 'paused', 'completed_with_errors')"
-    ))
+    let rows: Vec<JobRow> = sqlx::query_as(
+        "SELECT * FROM translation_jobs WHERE status IN ('queued', 'running', 'paused', 'completed_with_errors')",
+    )
     .fetch_all(db)
     .await?;
 
@@ -1003,7 +988,7 @@ pub async fn update_glossary_entry(
     Path((book_id, entry_id)): Path<(String, String)>,
     Json(req): Json<UpdateGlossaryRequest>,
 ) -> AppResult<Json<GlossaryEntryDto>> {
-    let mut item: GlossaryEntryDto = sqlx::query_as(concat!("SELECT ", glossary_cols!(), " FROM book_glossaries WHERE id = ? AND book_id = ?"))
+    let mut item: GlossaryEntryDto = sqlx::query_as("SELECT * FROM book_glossaries WHERE id = ? AND book_id = ?")
         .bind(&entry_id).bind(&book_id)
         .fetch_optional(&state.db)
         .await?
@@ -1174,7 +1159,7 @@ pub async fn create_translation_job(
 }
 
 pub async fn stop_translation_job(State(state): State<AppState>, AdminUser(_): AdminUser, Path(book_id): Path<String>) -> AppResult<Json<TranslationJobDto>> {
-    let mut job: JobRow = sqlx::query_as(concat!("SELECT ", job_cols!(), " FROM translation_jobs WHERE book_id = ?"))
+    let mut job: JobRow = sqlx::query_as("SELECT * FROM translation_jobs WHERE book_id = ?")
         .bind(&book_id)
         .fetch_optional(&state.db)
         .await?
@@ -1258,11 +1243,9 @@ pub async fn get_book_translation_workbench(
     let target_lang = global_cfg.as_ref().map_or_else(|| DEFAULT_TARGET_LANG.into(), |c| c.target_lang.clone());
     let preflight = state.translation.get_or_compute_preflight(&book, &target_lang).await?;
 
-    let active_job: Option<TranslationJobDto> = sqlx::query_as::<_, JobRow>(concat!(
-        "SELECT ",
-        job_cols!(),
-        " FROM translation_jobs WHERE book_id = ?"
-    ))
+    let active_job: Option<TranslationJobDto> = sqlx::query_as::<_, JobRow>(
+        "SELECT * FROM translation_jobs WHERE book_id = ?",
+    )
     .bind(&book.id)
     .fetch_optional(&state.db)
     .await?

@@ -90,12 +90,6 @@ struct AiConfigRow {
     system_prompt: Option<String>,
 }
 
-macro_rules! ai_cols {
-    () => {
-        "base_url, api_key_encrypted, translate_model, lookup_model, target_lang, system_prompt"
-    };
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedAiConfig {
     pub base_url: String,
@@ -120,7 +114,7 @@ fn row_to_resolved(m: AiConfigRow, secret_key: &[u8; 32]) -> AppResult<ResolvedA
 }
 
 async fn load_global_ai_row(db: &DbPool) -> AppResult<Option<AiConfigRow>> {
-    Ok(sqlx::query_as(concat!("SELECT ", ai_cols!(), " FROM ai_configs LIMIT 1")).fetch_optional(db).await?)
+    Ok(sqlx::query_as("SELECT * FROM ai_configs LIMIT 1").fetch_optional(db).await?)
 }
 
 pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> AppResult<Option<ResolvedAiConfig>> {

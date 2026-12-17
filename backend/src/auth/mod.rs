@@ -19,11 +19,6 @@ use crate::state::AppState;
 const SESSION_COOKIE_NAME: &str = "lecto_session";
 const SESSION_TTL_DAYS: i64 = 30;
 const INVITE_TTL_DAYS: i64 = 7;
-macro_rules! user_cols {
-    () => {
-        "id, username, display_name, password_hash, role, is_active, reader_prefs_json, created_at"
-    };
-}
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct UserDto {
@@ -322,7 +317,7 @@ pub async fn auth_login(
     Json(req): Json<LoginRequest>,
 ) -> AppResult<(CookieJar, Json<UserDto>)> {
     let username = req.username.trim().to_ascii_lowercase();
-    let user: UserDto = sqlx::query_as(concat!("SELECT ", user_cols!(), " FROM users WHERE username = ?"))
+    let user: UserDto = sqlx::query_as("SELECT * FROM users WHERE username = ?")
         .bind(username)
         .fetch_optional(&state.db)
         .await?
@@ -394,7 +389,7 @@ pub async fn update_reader_prefs(
 }
 
 pub async fn list_users(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<Vec<UserDto>>> {
-    Ok(Json(sqlx::query_as(concat!("SELECT ", user_cols!(), " FROM users ORDER BY created_at ASC")).fetch_all(&state.db).await?))
+    Ok(Json(sqlx::query_as("SELECT * FROM users ORDER BY created_at ASC").fetch_all(&state.db).await?))
 }
 
 pub async fn create_user(
@@ -412,7 +407,7 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> AppResult<Json<UserDto>> {
-    let mut target: UserDto = sqlx::query_as(concat!("SELECT ", user_cols!(), " FROM users WHERE id = ?"))
+    let mut target: UserDto = sqlx::query_as("SELECT * FROM users WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
         .await?
