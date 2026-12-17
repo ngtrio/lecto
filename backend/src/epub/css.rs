@@ -60,16 +60,12 @@ pub(super) fn sanitize_inline_style(raw_style: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut decls = DeclarationBlock::parse_string(
+    let decls = DeclarationBlock::parse_string(
         trimmed,
         ParserOptions { error_recovery: true, ..Default::default() },
     )
     .ok()?;
-    sanitize_declarations(&mut decls);
-    if decls.declarations.is_empty() {
-        return None;
-    }
-    decls
+    sanitize_declarations(decls)?
         .to_css_string(PrinterOptions { minify: true, ..Default::default() })
         .ok()
         .filter(|s| !s.is_empty())
@@ -88,29 +84,26 @@ fn is_unconditional_screen_media(query: &MediaList<'_>) -> bool {
 }
 
 fn sanitize_rules(rules: Vec<CssRule<'_>>) -> Vec<CssRule<'_>> {
-    let mut out = Vec::with_capacity(rules.len());
-    for rule in rules {
-        match rule {
-            CssRule::Style(mut s) => {
-                sanitize_declarations(&mut s.declarations);
-                if s.declarations.declarations.is_empty() {
-                    continue;
-                }
-                let scoped: Vec<_> = s.selectors.0.iter().filter_map(scope_selector).collect();
-                if !scoped.is_empty() {
-                    s.selectors = SelectorList::from_vec(scoped);
-                    s.rules = CssRuleList(Vec::new());
-                    out.push(CssRule::Style(s));
-                }
+    rules.into_iter().flat_map(sanitize_rule).collect()
+}
+
+fn sanitize_rule(rule: CssRule<'_>) -> Vec<CssRule<'_>> {
+    match rule {
+        CssRule::Style(mut s) => {
+            let Some(decls) = sanitize_declarations(s.declarations) else { return Vec::new() };
+            let scoped: Vec<_> = s.selectors.0.iter().filter_map(scope_selector).collect();
+            if scoped.is_empty() {
+                return Vec::new();
             }
-            // Keep unconditional `all`/`screen` media blocks; drop `print`, dark-mode hacks, etc.
-            CssRule::Media(m) if is_unconditional_screen_media(&m.query) => {
-                out.extend(sanitize_rules(m.rules.0));
-            }
-            _ => {}
+            s.declarations = decls;
+            s.selectors = SelectorList::from_vec(scoped);
+            s.rules = CssRuleList(Vec::new());
+            vec![CssRule::Style(s)]
         }
+        // Keep unconditional `all`/`screen` media blocks; drop `print`, dark-mode hacks, etc.
+        CssRule::Media(m) if is_unconditional_screen_media(&m.query) => sanitize_rules(m.rules.0),
+        _ => Vec::new(),
     }
-    out
 }
 
 fn scope_selector<'i>(sel: &Selector<'i>) -> Option<Selector<'i>> {
@@ -219,17 +212,18 @@ fn rewrite_component<'i>(comp: &Component<'i>) -> Option<Component<'i>> {
 // Declaration Allowlist
 // ============================================================================
 
-fn sanitize_declarations<'i>(block: &mut DeclarationBlock<'i>) {
-    let normal = std::mem::take(&mut block.declarations);
-    let important = std::mem::take(&mut block.important_declarations);
-    let mut clean = Vec::with_capacity(normal.len() + important.len());
-    for prop in normal.into_iter().chain(important) {
-        filter_property(prop, &mut clean);
-    }
-    block.declarations = clean;
+fn sanitize_declarations(block: DeclarationBlock<'_>) -> Option<DeclarationBlock<'_>> {
+    let declarations: Vec<_> = block
+        .declarations
+        .into_iter()
+        .chain(block.important_declarations)
+        .flat_map(sanitize_property)
+        .collect();
+    (!declarations.is_empty())
+        .then_some(DeclarationBlock { declarations, important_declarations: Vec::new() })
 }
 
-fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
+fn sanitize_property(prop: Property<'_>) -> Vec<Property<'_>> {
     match prop {
         Property::FontStyle(_)
         | Property::FontWeight(_)
@@ -249,38 +243,34 @@ fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
         | Property::BorderTopStyle(_)
         | Property::BorderBottomStyle(_)
         | Property::BorderLeftStyle(_)
-        | Property::BorderRightStyle(_) => out.push(prop),
+        | Property::BorderRightStyle(_) => vec![prop],
 
-        Property::ListStyleType(lst) if is_safe_list_style_type(&lst) => {
-            out.push(Property::ListStyleType(lst));
-        }
+        Property::ListStyleType(ref lst) if is_safe_list_style_type(lst) => vec![prop],
         Property::ListStyle(ls) if is_safe_list_style_type(&ls.list_style_type) => {
-            out.push(Property::ListStyleType(ls.list_style_type));
-            out.push(Property::ListStylePosition(ls.position));
+            vec![Property::ListStyleType(ls.list_style_type), Property::ListStylePosition(ls.position)]
         }
 
-        Property::FontSize(sz) => {
-            if let Some(rel) = relative_font_size(sz) {
-                out.push(Property::FontSize(rel));
-            }
-        }
+        Property::FontSize(sz) => relative_font_size(sz).into_iter().map(Property::FontSize).collect(),
         Property::FontFamily(fams) if contains_monospace(&fams) => {
-            out.push(Property::FontFamily(vec![FontFamily::Generic(GenericFontFamily::Monospace)]));
+            vec![Property::FontFamily(vec![FontFamily::Generic(GenericFontFamily::Monospace)])]
         }
         Property::Font(f) => {
-            out.push(Property::FontStyle(f.style));
-            out.push(Property::FontWeight(f.weight));
-            out.push(Property::FontVariantCaps(f.variant_caps));
+            let mut out = vec![
+                Property::FontStyle(f.style),
+                Property::FontWeight(f.weight),
+                Property::FontVariantCaps(f.variant_caps),
+            ];
             if let Some(rel) = relative_font_size(f.size) {
                 out.push(Property::FontSize(rel));
             }
             if contains_monospace(&f.family) {
                 out.push(Property::FontFamily(vec![FontFamily::Generic(GenericFontFamily::Monospace)]));
             }
+            out
         }
 
-        Property::TextDecoration(td, _) => emit_text_decoration(td.line, out),
-        Property::TextDecorationLine(line, _) => emit_text_decoration(line, out),
+        Property::TextDecoration(td, _) => sanitize_text_decoration(td.line),
+        Property::TextDecorationLine(line, _) => sanitize_text_decoration(line),
 
         Property::MarginLeft(ref v)
         | Property::MarginRight(ref v)
@@ -292,47 +282,46 @@ fn filter_property<'i>(prop: Property<'i>, out: &mut Vec<Property<'i>>) {
         | Property::PaddingInlineEnd(ref v)
             if is_intentional_indent(v) =>
         {
-            out.push(prop);
+            vec![prop]
         }
-        Property::MarginTop(v) if is_section_top_margin(&v) => out.push(Property::MarginTop(v)),
-        Property::Margin(m) => {
-            if is_section_top_margin(&m.top) {
-                out.push(Property::MarginTop(m.top));
-            }
-            if is_intentional_indent(&m.left) {
-                out.push(Property::MarginLeft(m.left));
-            }
-            if is_intentional_indent(&m.right) {
-                out.push(Property::MarginRight(m.right));
-            }
-        }
-        Property::Padding(p) => {
-            if is_intentional_indent(&p.left) {
-                out.push(Property::PaddingLeft(p.left));
-            }
-            if is_intentional_indent(&p.right) {
-                out.push(Property::PaddingRight(p.right));
-            }
-        }
+        Property::MarginTop(ref v) if is_section_top_margin(v) => vec![prop],
+        Property::Margin(m) => [
+            is_section_top_margin(&m.top).then_some(Property::MarginTop(m.top)),
+            is_intentional_indent(&m.left).then_some(Property::MarginLeft(m.left)),
+            is_intentional_indent(&m.right).then_some(Property::MarginRight(m.right)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        Property::Padding(p) => [
+            is_intentional_indent(&p.left).then_some(Property::PaddingLeft(p.left)),
+            is_intentional_indent(&p.right).then_some(Property::PaddingRight(p.right)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
 
         Property::Border(b) => {
-            let style = effective_border_style(b.style, &b.color);
-            if style != LineStyle::None {
-                out.push(Property::BorderWidth(BorderWidth {
+            let s = effective_border_style(b.style, &b.color);
+            let border_style = Property::BorderStyle(BorderStyle { top: s, right: s, bottom: s, left: s });
+            if s == LineStyle::None {
+                vec![border_style]
+            } else {
+                let border_width = Property::BorderWidth(BorderWidth {
                     top: b.width.clone(),
                     right: b.width.clone(),
                     bottom: b.width.clone(),
                     left: b.width,
-                }));
+                });
+                vec![border_width, border_style]
             }
-            out.push(Property::BorderStyle(BorderStyle { top: style, right: style, bottom: style, left: style }));
         }
-        Property::BorderTop(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderTopWidth, Property::BorderTopStyle, out),
-        Property::BorderBottom(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderBottomWidth, Property::BorderBottomStyle, out),
-        Property::BorderLeft(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderLeftWidth, Property::BorderLeftStyle, out),
-        Property::BorderRight(b) => emit_border_side(b.width, b.style, &b.color, Property::BorderRightWidth, Property::BorderRightStyle, out),
+        Property::BorderTop(b) => sanitize_border_side(b.width, b.style, &b.color, Property::BorderTopWidth, Property::BorderTopStyle),
+        Property::BorderBottom(b) => sanitize_border_side(b.width, b.style, &b.color, Property::BorderBottomWidth, Property::BorderBottomStyle),
+        Property::BorderLeft(b) => sanitize_border_side(b.width, b.style, &b.color, Property::BorderLeftWidth, Property::BorderLeftStyle),
+        Property::BorderRight(b) => sanitize_border_side(b.width, b.style, &b.color, Property::BorderRightWidth, Property::BorderRightStyle),
 
-        _ => {}
+        _ => Vec::new(),
     }
 }
 
@@ -340,10 +329,15 @@ fn is_safe_list_style_type(lst: &ListStyleType<'_>) -> bool {
     matches!(lst, ListStyleType::None | ListStyleType::CounterStyle(CounterStyle::Predefined(_)))
 }
 
-fn emit_text_decoration<'i>(line: TextDecorationLine, out: &mut Vec<Property<'i>>) {
-    let safe = line & (TextDecorationLine::Underline | TextDecorationLine::LineThrough | TextDecorationLine::Overline);
+fn sanitize_text_decoration<'i>(line: TextDecorationLine) -> Vec<Property<'i>> {
+    let safe = line
+        & (TextDecorationLine::Underline
+            | TextDecorationLine::LineThrough
+            | TextDecorationLine::Overline);
     if !safe.is_empty() || line.is_empty() {
-        out.push(Property::TextDecorationLine(safe, VendorPrefix::None));
+        vec![Property::TextDecorationLine(safe, VendorPrefix::None)]
+    } else {
+        Vec::new()
     }
 }
 
@@ -351,19 +345,15 @@ fn effective_border_style(style: LineStyle, color: &CssColor) -> LineStyle {
     if matches!(color, CssColor::RGBA(rgba) if rgba.alpha == 0) { LineStyle::None } else { style }
 }
 
-fn emit_border_side<'i>(
+fn sanitize_border_side<'i>(
     width: BorderSideWidth,
     style: LineStyle,
     color: &CssColor,
     make_width: fn(BorderSideWidth) -> Property<'i>,
     make_style: fn(LineStyle) -> Property<'i>,
-    out: &mut Vec<Property<'i>>,
-) {
+) -> Vec<Property<'i>> {
     let s = effective_border_style(style, color);
-    if s != LineStyle::None {
-        out.push(make_width(width));
-    }
-    out.push(make_style(s));
+    if s == LineStyle::None { vec![make_style(s)] } else { vec![make_width(width), make_style(s)] }
 }
 
 /// Keep positive relative font sizes (`em`, `%`, `smaller`/`larger`) so Lecto's `--r-font-size` slider scales text;
