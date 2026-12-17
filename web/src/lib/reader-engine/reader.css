@@ -288,26 +288,6 @@
 .lecto-pair[data-lecto-tag="h4"] { margin-top: 0.95em; margin-bottom: 0.55em; }
 .lecto-pair[data-lecto-tag^="h"] .lecto-orig > :first-child { margin-top: 0; }
 
-/* Subtle left focus indicator pip on hovered paragraph */
-.lecto-pair::after {
-  content: "";
-  position: absolute;
-  left: -2px;
-  top: 12px;
-  bottom: 12px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--r-accent);
-  opacity: 0;
-  transition: opacity 180ms ease;
-  pointer-events: none;
-}
-@media (hover: hover) {
-  .lecto-pair:hover::after {
-    opacity: 0.72;
-  }
-}
-
 /* Optical Spotlight Focus Lens */
 @media (hover: hover) {
   .lecto-reader-root[data-spotlight="1"] .lecto-reader-article:hover .lecto-pair {
