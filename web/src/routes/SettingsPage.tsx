@@ -54,13 +54,13 @@ export function SettingsPage({ user }: { user: UserDto }) {
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)] lg:flex-row">
-      <aside className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-3 lg:w-[232px] lg:flex-col lg:border-b-0 lg:border-r lg:p-4">
+      <aside className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3 pb-2.5 pt-[calc(env(safe-area-inset-top)+10px)] lg:w-[232px] lg:flex-col lg:items-stretch lg:border-b-0 lg:border-r lg:p-4">
         <button
           type="button"
           onClick={() => navigate({ to: '/' })}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] lg:mb-3"
+          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] sm:px-2.5 lg:mb-3 lg:py-1.5"
         >
-          <ArrowLeft className="h-3.5 w-3.5" /> 返回书库
+          <ArrowLeft className="h-3.5 w-3.5" /> <span className="hidden sm:inline">返回</span>书库
         </button>
 
         <div className="hidden px-2 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)] lg:block">个人设置</div>
@@ -70,7 +70,7 @@ export function SettingsPage({ user }: { user: UserDto }) {
             key={key}
             type="button"
             onClick={() => navigate({ search: { tab: key } })}
-            className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-[13.5px] transition ${
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-[13px] transition sm:gap-2 sm:text-[13.5px] ${
               activeTab === key ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs' : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]'
             }`}
           >
@@ -79,29 +79,29 @@ export function SettingsPage({ user }: { user: UserDto }) {
         ))}
 
         {user.role === 'admin' && (
-          <div className="mt-4 hidden border-t border-[var(--border-hairline)] pt-3 lg:block">
+          <div className="ml-auto shrink-0 lg:ml-0 lg:mt-4 lg:border-t lg:border-[var(--border-hairline)] lg:pt-3">
             <button
               type="button"
               onClick={() => navigate({ to: '/admin', search: { tab: 'books' } })}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] lg:flex lg:w-full lg:gap-2 lg:px-2.5 lg:py-1.5"
             >
-              <Settings className="h-3.5 w-3.5" /> 前往管理后台 →
+              <Settings className="h-3.5 w-3.5" /> <span className="hidden lg:inline">前往</span>管理后台<span className="hidden lg:inline"> →</span>
             </button>
           </div>
         )}
       </aside>
 
-      <main className="flex-1 overflow-y-auto p-4 pb-16 lg:p-8">
+      <main className="flex-1 overflow-y-auto p-3.5 pb-[calc(env(safe-area-inset-bottom)+48px)] sm:p-4 sm:pb-16 lg:p-8">
         {activeTab === 'reader' && !draftPrefs && (
           <div className="py-16 text-center text-sm text-[var(--ink-muted)]">正在读取阅读偏好…</div>
         )}
 
         {activeTab === 'reader' && draftPrefs && (
-          <section className="max-w-[680px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs">
-            <h1 className="font-editorial text-[20px] font-semibold">个人默认阅读排版</h1>
+          <section className="max-w-[680px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-6">
+            <h1 className="font-editorial text-[19px] font-semibold sm:text-[20px]">个人默认阅读排版</h1>
             <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">按用户账号持久化，跨桌面与手机浏览器自动生效。</p>
 
-            <div className="font-editorial my-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4" style={{ fontSize: `${draftPrefs.font_size}px`, lineHeight: draftPrefs.line_height }}>
+            <div className="font-editorial my-4 break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 sm:p-4" style={{ fontSize: `${draftPrefs.font_size}px`, lineHeight: draftPrefs.line_height }}>
               <div>A calm surface trusts the reader: controls rest beyond awareness until called forward.</div>
               <div className="mt-1.5 text-[0.91em] text-[var(--ink-secondary)]">静谧表层选择信任读者：控件安静退居注意力边缘，只待一次有意识的手势唤出。</div>
             </div>
@@ -127,11 +127,11 @@ export function SettingsPage({ user }: { user: UserDto }) {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label className="lecto-label">字号：{draftPrefs.font_size}px</label>
-                  <input type="range" min={14} max={26} value={draftPrefs.font_size} onChange={(e) => editPrefs({ font_size: Number(e.target.value) })} className="w-full accent-[var(--accent)]" />
+                  <input type="range" min={14} max={26} value={draftPrefs.font_size} onChange={(e) => editPrefs({ font_size: Number(e.target.value) })} className="h-7 w-full accent-[var(--accent)] sm:h-auto" />
                 </div>
                 <div>
                   <label className="lecto-label">行距：{draftPrefs.line_height.toFixed(2)}</label>
-                  <input type="range" min={1.45} max={2.15} step={0.05} value={draftPrefs.line_height} onChange={(e) => editPrefs({ line_height: Number(e.target.value) })} className="w-full accent-[var(--accent)]" />
+                  <input type="range" min={1.45} max={2.15} step={0.05} value={draftPrefs.line_height} onChange={(e) => editPrefs({ line_height: Number(e.target.value) })} className="h-7 w-full accent-[var(--accent)] sm:h-auto" />
                 </div>
               </div>
 
@@ -148,9 +148,9 @@ export function SettingsPage({ user }: { user: UserDto }) {
 
               <div>
                 <label className="lecto-label">默认双语排版（桌面宽屏生效）</label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {([['scroll', '单栏精读（逐段双语）'], ['parallel', '桌面左右对照（并排双栏）']] as const).map(([id, label]) => (
-                    <button key={id} type="button" onClick={() => editPrefs({ layout: id })} className={optionCls(draftPrefs.layout === id)}>
+                    <button key={id} type="button" onClick={() => editPrefs({ layout: id })} className={`${optionCls(draftPrefs.layout === id)} px-3 py-2 sm:py-1.5`}>
                       {label}
                     </button>
                   ))}
@@ -158,7 +158,7 @@ export function SettingsPage({ user }: { user: UserDto }) {
               </div>
 
               <div className="flex justify-end pt-2">
-                <button type="button" disabled={savePrefsMut.isPending} onClick={() => savePrefsMut.mutate(draftPrefs)} className="lecto-btn-ink rounded-md px-4 py-2 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50">
+                <button type="button" disabled={savePrefsMut.isPending} onClick={() => savePrefsMut.mutate(draftPrefs)} className="lecto-btn-ink w-full rounded-md px-4 py-2.5 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50 sm:w-auto sm:py-2">
                   {savePrefsMut.isPending ? '保存中…' : '保存默认偏好'}
                 </button>
               </div>
@@ -167,8 +167,8 @@ export function SettingsPage({ user }: { user: UserDto }) {
         )}
 
         {activeTab === 'account' && (
-          <section className="max-w-[680px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-xs">
-            <h1 className="font-editorial mb-4 text-[20px] font-semibold">账号与安全</h1>
+          <section className="max-w-[680px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-6">
+            <h1 className="font-editorial mb-4 text-[19px] font-semibold sm:text-[20px]">账号与安全</h1>
             <form onSubmit={(e) => { e.preventDefault(); saveMeMut.mutate(); }} className="space-y-3.5">
               <div>
                 <label className="lecto-label">用户名</label>
@@ -188,11 +188,11 @@ export function SettingsPage({ user }: { user: UserDto }) {
                   <input type="password" minLength={6} value={account.newPassword} onChange={(e) => setAccount((a) => ({ ...a, newPassword: e.target.value }))} className="lecto-input" />
                 </div>
               </div>
-              <div className="flex items-center justify-between pt-3">
-                <button type="button" onClick={() => logoutMut.mutate()} className="inline-flex items-center gap-1.5 rounded-md bg-[var(--danger-soft)] px-3.5 py-2 text-[13px] font-medium text-[var(--danger)]">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3">
+                <button type="button" onClick={() => logoutMut.mutate()} className="inline-flex items-center gap-1.5 rounded-md bg-[var(--danger-soft)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--danger)] sm:py-2">
                   <LogOut className="h-3.5 w-3.5" /> 退出登录
                 </button>
-                <button type="submit" disabled={saveMeMut.isPending} className="lecto-btn-ink rounded-md px-4 py-2 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50">
+                <button type="submit" disabled={saveMeMut.isPending} className="lecto-btn-ink rounded-md px-4 py-2.5 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50 sm:py-2">
                   {saveMeMut.isPending ? '保存中…' : '保存更改'}
                 </button>
               </div>

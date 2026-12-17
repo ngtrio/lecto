@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet, useLocation } from '@tanstack/react-router';
 import { api, type UserDto } from '@/lib/api/client';
+import { APP_THEME_COLORS, setDocumentThemeColor } from '@/components/shared';
 import { ToastHost } from '@/components/ToastHost';
 import { InviteAcceptPage, LoginPage, SetupPage } from '@/routes/AuthPages';
 import { LibraryPage, type LibrarySearch } from '@/routes/LibraryPage';
@@ -18,7 +19,10 @@ function RootLayout() {
   const { pathname } = useLocation();
   const { data: status, isLoading } = useAuthStatus();
 
-  useEffect(() => { document.documentElement.setAttribute('data-theme', theme); }, [theme]);
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    setDocumentThemeColor(APP_THEME_COLORS[theme]);
+  }, [theme]);
 
   if (isLoading) {
     return <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--ink-muted)]">正在连接 Lecto…</div>;

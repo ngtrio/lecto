@@ -12,10 +12,24 @@ import {
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { ArrowLeft, ArrowRight, Moon, RotateCcw, Search, Sun, Trash2, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  List,
+  Moon,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  StickyNote,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { GlossaryEditor } from '@/components/GlossaryEditor';
 import { MarkdownExportModal } from '@/components/MarkdownExportModal';
-import { HighlightsList, jobProgress, useToastMutation } from '@/components/shared';
+import { APP_THEME_COLORS, HighlightsList, jobProgress, setDocumentThemeColor, useToastMutation } from '@/components/shared';
 import {
   api,
   type ActiveTranslationJobSummary,
@@ -68,6 +82,11 @@ const DEFAULT_PREFS: ReaderPrefs = {
 };
 
 const VERNIER_TICKS = Array.from({ length: 41 }, (_, i) => i);
+const BILINGUAL_MODES = [
+  ['original', 'EN', '1'],
+  ['dual', '双语', '2'],
+  ['translated', '中', '3'],
+] as const;
 
 const oneOf = <T extends string>(val: string | null | undefined, allowed: readonly T[], fallback: T): T =>
   val && (allowed as readonly string[]).includes(val) ? (val as T) : fallback;
@@ -104,10 +123,12 @@ function floatingCardStyle(
 ): CSSProperties {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const left = Math.max(16, Math.min(vw - width - 84, rect.left + rect.width / 2 - width / 2));
+  const safeWidth = Math.min(width, Math.max(240, vw - 32));
+  const rightMargin = vw >= 900 ? 84 : 16;
+  const left = Math.max(16, Math.min(vw - safeWidth - rightMargin, rect.left + rect.width / 2 - safeWidth / 2));
   return opts.placeBelow
-    ? { left, top: Math.max(opts.minTop ?? 0, Math.min(vh - opts.bottomReserve, rect.bottom + opts.gap)), width }
-    : { left, bottom: Math.max(24, vh - rect.top + opts.gap), width };
+    ? { left, top: Math.max(opts.minTop ?? 0, Math.min(vh - opts.bottomReserve, rect.bottom + opts.gap)), width: safeWidth }
+    : { left, bottom: Math.max(24, vh - rect.top + opts.gap), width: safeWidth };
 }
 
 function flattenToc(items: TocItem[], depth = 0): Array<{ item: TocItem; depth: number }> {
@@ -143,8 +164,9 @@ function renderMiniMarkdown(text: string): ReactNode {
 }
 
 function useIsMobile(): boolean {
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768);
+  const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
   useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 767px)');
     const update = () => setIsMobile(mq.matches);
     update();
@@ -152,6 +174,30 @@ function useIsMobile(): boolean {
     return () => mq.removeEventListener('change', update);
   }, []);
   return isMobile;
+}
+
+/** Tracks soft-keyboard overlap via VisualViewport so fixed bottom sheets stay visible on mobile. */
+function useKeyboardInset(active: boolean): number {
+  const [inset, setInset] = useState(0);
+  useEffect(() => {
+    const vv = active ? window.visualViewport : null;
+    if (!vv) {
+      setInset(0);
+      return;
+    }
+    const update = () => {
+      const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      setInset(offset > 80 ? offset : 0);
+    };
+    update();
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      vv.removeEventListener('scroll', update);
+    };
+  }, [active]);
+  return inset;
 }
 
 function ToolBtn({
@@ -174,7 +220,7 @@ function ToolBtn({
       type="button"
       title={title}
       onClick={onClick}
-      className={`inline-flex items-center gap-1 border px-2 py-1 text-[11px] transition md:px-2.5 ${
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap border px-2 py-1 text-[11px] transition md:px-2.5 ${
         active
           ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] text-[var(--r-accent)]'
           : 'border-[var(--r-hairline)] text-[var(--r-muted)] hover:border-[var(--r-hairline-strong)] hover:text-[var(--r-ink)]'
@@ -226,9 +272,13 @@ export function ReaderPage() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [activeFootnote, setActiveFootnote] = useState<FootnoteClickEvent | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ImageClickEvent | null>(null);
+  const [chromeVisible, setChromeVisible] = useState(true);
 
   const activeFootnoteRef = useRef<FootnoteClickEvent | null>(null);
   activeFootnoteRef.current = activeFootnote;
+  const isMobileRef = useRef(isMobile);
+  isMobileRef.current = isMobile;
+  const downScrollAccumRef = useRef(0);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<LectoReaderEngine | null>(null);
   const activeChapterMetaRef = useRef<ChapterLoadMeta | null>(null);
@@ -304,6 +354,16 @@ export function ReaderPage() {
     });
   }, [prefs.veil, prefs.spotlight, prefs.show_inline_notes]);
   useEffect(() => { engineRef.current?.setHighlights(highlights); }, [highlights]);
+  useEffect(() => {
+    if (!isMobile || activeDrawer) {
+      downScrollAccumRef.current = 0;
+      setChromeVisible(true);
+    }
+  }, [isMobile, activeDrawer]);
+  useEffect(() => {
+    setDocumentThemeColor(READER_THEMES[typography.theme].bg);
+    return () => setDocumentThemeColor(APP_THEME_COLORS[useUiStore.getState().theme]);
+  }, [typography.theme]);
 
   useEffect(() => {
     const onResize = () => setLayoutTick((n) => n + 1);
@@ -534,6 +594,8 @@ export function ReaderPage() {
         },
         onChapterLoad: (meta) => {
           activeChapterMetaRef.current = meta;
+          downScrollAccumRef.current = 0;
+          setChromeVisible(true);
           setActiveFootnote(null);
           useReaderStore.setState({ selection: null });
           if (useReaderStore.getState().bilingualMode !== 'original') {
@@ -578,11 +640,30 @@ export function ReaderPage() {
         },
         onImageClick: setLightboxImage,
         onInternalJump: recordUndoSnapshot,
-        onTapZone: () => {
+        onTapZone: (info) => {
           if (activeFootnoteRef.current) return setActiveFootnote(null);
           const st = useReaderStore.getState();
           if (st.selection) return closeSelection();
-          if (st.activeDrawer === 'console') useReaderStore.setState({ activeDrawer: null });
+          if (st.activeDrawer === 'console') return useReaderStore.setState({ activeDrawer: null });
+          if (info?.toggledVeil) return;
+          if (isMobileRef.current) {
+            downScrollAccumRef.current = 0;
+            setChromeVisible((v) => !v);
+          }
+        },
+        onScroll: ({ scrollTop, maxScroll, deltaY }) => {
+          if (!isMobileRef.current) return;
+          const st = useReaderStore.getState();
+          if (st.activeDrawer || st.selection || activeFootnoteRef.current) return;
+          if (maxScroll < 160 || scrollTop <= 24 || maxScroll - scrollTop <= 48) {
+            downScrollAccumRef.current = 0;
+            setChromeVisible(true);
+          } else if (deltaY > 0) {
+            downScrollAccumRef.current += deltaY;
+            if (downScrollAccumRef.current > 96) setChromeVisible(false);
+          } else if (deltaY < 0) {
+            downScrollAccumRef.current = 0;
+          }
         },
       },
     );
@@ -699,6 +780,19 @@ export function ReaderPage() {
   };
 
   const sheetDrawerOpen = activeDrawer === 'toc' || activeDrawer === 'highlights' || activeDrawer === 'glossary';
+  const mobileChromeVisible = !isMobile || chromeVisible || Boolean(activeDrawer) || bookLoading || Boolean(bookError);
+  const showMobileBottomBar = isMobile && chromeVisible && !activeDrawer && !selection && !activeFootnote && !bookLoading && !bookError;
+  const mobileIconBtnCls = (active = false) =>
+    `inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition ${
+      active
+        ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] text-[var(--r-accent)]'
+        : 'border-[var(--r-hairline)] text-[var(--r-muted)] active:bg-[var(--r-subtle)]'
+    }`;
+  const floatingBottomCls = isMobile
+    ? showMobileBottomBar
+      ? 'bottom-[calc(env(safe-area-inset-bottom)+104px)]'
+      : 'bottom-[calc(env(safe-area-inset-bottom)+34px)]'
+    : 'bottom-5';
 
   return (
     <div
@@ -721,37 +815,101 @@ export function ReaderPage() {
       />
 
       {/* Top Precision Hardware Telemetry Bar */}
-      <header
-        onClick={(e) => e.stopPropagation()}
-        className="font-r-mono relative z-40 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--r-hairline)] bg-[color-mix(in_srgb,var(--r-canvas)_88%,transparent)] px-3.5 backdrop-blur-md md:px-6"
-      >
-        <div className="flex min-w-0 items-center gap-2.5 md:gap-3">
-          <button
-            type="button"
-            onClick={() => navigate({ to: '/' })}
-            title="返回书库"
-            className="inline-flex items-center gap-1.5 text-[11px] tracking-[0.08em] text-[var(--r-muted)] transition hover:text-[var(--r-ink)]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">书库</span>
-          </button>
-          <span className="h-3.5 w-px bg-[var(--r-hairline-strong)]" />
-          <span className="text-[11px] tabular-nums text-[var(--r-muted)]" title={currentLocator?.chapterTitle || bookDetail?.title}>
-            {String(secIdx).padStart(2, '0')}/{String(secTotal).padStart(2, '0')}
-          </span>
+      {isMobile ? (
+        <header
+          onClick={(e) => e.stopPropagation()}
+          className={`fixed inset-x-0 top-0 z-40 border-b border-[var(--r-hairline)] bg-[color-mix(in_srgb,var(--r-canvas)_92%,transparent)] pt-[env(safe-area-inset-top)] backdrop-blur-md transition-transform duration-200 ${
+            mobileChromeVisible ? 'translate-y-0' : 'pointer-events-none -translate-y-full'
+          }`}
+        >
+          <div className="flex h-12 items-center justify-between gap-1.5 px-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => navigate({ to: '/' })}
+                aria-label="返回书库"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[var(--r-muted)] active:bg-[var(--r-subtle)] active:text-[var(--r-ink)]"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+              <span className="font-r-mono shrink-0 text-[11px] tabular-nums text-[var(--r-muted)]">
+                {String(secIdx).padStart(2, '0')}/{String(secTotal).padStart(2, '0')}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--r-tr)]">
+                {currentLocator?.chapterTitle || bookDetail?.title || ''}
+              </span>
+            </div>
 
-          {bilingualMode === 'dual' && (
-            <ToolBtn
-              dot
-              active={prefs.veil}
-              title="薄雾显译 (V)：中文默认柔和雾化，鼠标划过或轻触段落瞬间清晰"
-              onClick={() => updatePref('veil', !prefs.veil)}
-              className="!py-0.5 text-[10.5px]"
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                aria-label="目录与术语"
+                onClick={() => toggleDrawer('toc')}
+                className={mobileIconBtnCls(activeDrawer === 'toc' || activeDrawer === 'glossary')}
+              >
+                <List className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="划线与笔记"
+                onClick={() => toggleDrawer('highlights')}
+                className={`relative ${mobileIconBtnCls(activeDrawer === 'highlights')}`}
+              >
+                <StickyNote className="h-4 w-4" />
+                {highlights.length > 0 && (
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--r-accent)]" />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label={isDark ? '切换日光纸面' : '切换暗房墨夜'}
+                onClick={() => updatePref('theme', isDark ? 'paper' : 'night')}
+                className={mobileIconBtnCls(false)}
+              >
+                {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                aria-label="调光与排版"
+                onClick={(e) => { e.stopPropagation(); toggleDrawer('console'); }}
+                className={mobileIconBtnCls(activeDrawer === 'console')}
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </header>
+      ) : (
+        <header
+          onClick={(e) => e.stopPropagation()}
+          className="font-r-mono relative z-40 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--r-hairline)] bg-[color-mix(in_srgb,var(--r-canvas)_88%,transparent)] px-3.5 backdrop-blur-md md:px-6"
+        >
+          <div className="flex min-w-0 items-center gap-2.5 md:gap-3">
+            <button
+              type="button"
+              onClick={() => navigate({ to: '/' })}
+              title="返回书库"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] tracking-[0.08em] text-[var(--r-muted)] transition hover:text-[var(--r-ink)]"
             >
-              薄雾显译
-            </ToolBtn>
-          )}
-          {!isMobile && (
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>书库</span>
+            </button>
+            <span className="h-3.5 w-px shrink-0 bg-[var(--r-hairline-strong)]" />
+            <span className="shrink-0 text-[11px] tabular-nums text-[var(--r-muted)]" title={currentLocator?.chapterTitle || bookDetail?.title}>
+              {String(secIdx).padStart(2, '0')}/{String(secTotal).padStart(2, '0')}
+            </span>
+
+            {bilingualMode === 'dual' && (
+              <ToolBtn
+                dot
+                active={prefs.veil}
+                title="薄雾显译 (V)：中文默认柔和雾化，悬停段落或轻触译文瞬间清晰"
+                onClick={() => updatePref('veil', !prefs.veil)}
+                className="!py-0.5 text-[10.5px]"
+              >
+                薄雾显译
+              </ToolBtn>
+            )}
             <ToolBtn
               dot
               active={prefs.spotlight}
@@ -761,78 +919,85 @@ export function ReaderPage() {
             >
               聚光
             </ToolBtn>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <div role="tablist" aria-label="双语阅读模式" className="inline-flex border border-[var(--r-hairline-strong)] bg-[var(--r-surface)]">
-            {([['original', 'EN', '1'], ['dual', '双语', '2'], ['translated', '中', '3']] as const).map(([m, label, hint], idx) => {
-              const active = bilingualMode === m;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  title={`快捷键 ${hint}`}
-                  onClick={() => handleSetBilingualMode(m)}
-                  className={`px-2 py-1 text-[11px] transition md:px-2.5 ${idx > 0 ? 'border-l border-[var(--r-hairline)]' : ''} ${
-                    active ? 'bg-[var(--r-accent)] font-semibold text-[var(--r-accent-contrast)]' : 'text-[var(--r-muted)] hover:text-[var(--r-ink)]'
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
           </div>
 
-          {!isMobile && bilingualMode === 'dual' && (
-            <ToolBtn
-              active={isParallelLayout}
-              title={isParallelLayout ? '切换单栏逐段' : '切换桌面左右对照'}
-              onClick={() => updatePref('layout', isParallelLayout ? 'scroll' : 'parallel')}
-            >
-              {isParallelLayout ? '双栏' : '单栏'}
-            </ToolBtn>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div role="tablist" aria-label="双语阅读模式" className="inline-flex shrink-0 border border-[var(--r-hairline-strong)] bg-[var(--r-surface)]">
+              {BILINGUAL_MODES.map(([m, label, hint], idx) => {
+                const active = bilingualMode === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    title={`快捷键 ${hint}`}
+                    onClick={() => handleSetBilingualMode(m)}
+                    className={`whitespace-nowrap px-2 py-1 text-[11px] transition md:px-2.5 ${idx > 0 ? 'border-l border-[var(--r-hairline)]' : ''} ${
+                      active ? 'bg-[var(--r-accent)] font-semibold text-[var(--r-accent-contrast)]' : 'text-[var(--r-muted)] hover:text-[var(--r-ink)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
 
-          <ToolBtn active={activeDrawer === 'toc'} title="目录 (C)" onClick={() => toggleDrawer('toc')}>
-            目录
-          </ToolBtn>
-
-          <ToolBtn active={activeDrawer === 'highlights'} title="划线与笔记 (N)" onClick={() => toggleDrawer('highlights')} className="hidden sm:inline-flex">
-            <span>笔记</span>
-            {highlights.length > 0 && <span className="opacity-70">{highlights.length}</span>}
-          </ToolBtn>
-
-          <ToolBtn active={activeDrawer === 'glossary'} title="本书术语表 (G)" onClick={() => toggleDrawer('glossary')} className="hidden md:inline-flex">
-            <span>术语</span>
-            {glossaryDirty ? (
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--r-accent)]" />
-            ) : glossary.length > 0 ? (
-              <span className="opacity-70">{glossary.length}</span>
-            ) : null}
-          </ToolBtn>
-
-          <button
-            type="button"
-            onClick={() => updatePref('theme', isDark ? 'paper' : 'night')}
-            title={isDark ? '切换日光纸面' : '切换暗房墨夜'}
-            className="inline-flex h-[26px] w-[26px] items-center justify-center border border-[var(--r-hairline)] text-[var(--r-muted)] transition hover:border-[var(--r-hairline-strong)] hover:text-[var(--r-ink)]"
-          >
-            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </button>
-
-          <div className="relative">
-            <ToolBtn active={activeDrawer === 'console'} title="调光与排版 (A)" onClick={(e) => { e.stopPropagation(); toggleDrawer('console'); }}>
-              调光
-            </ToolBtn>
-            {activeDrawer === 'console' && (
-              <OpticalConsolePopover prefs={prefs} isMobile={isMobile} isDark={isDark} onUpdatePref={updatePref} />
+            {bilingualMode === 'dual' && (
+              <ToolBtn
+                active={isParallelLayout}
+                title={isParallelLayout ? '切换单栏逐段' : '切换桌面左右对照'}
+                onClick={() => updatePref('layout', isParallelLayout ? 'scroll' : 'parallel')}
+                className="hidden lg:inline-flex"
+              >
+                {isParallelLayout ? '双栏' : '单栏'}
+              </ToolBtn>
             )}
+
+            <ToolBtn active={activeDrawer === 'toc'} title="目录 (C)" onClick={() => toggleDrawer('toc')}>
+              目录
+            </ToolBtn>
+
+            <ToolBtn active={activeDrawer === 'highlights'} title="划线与笔记 (N)" onClick={() => toggleDrawer('highlights')}>
+              <span>笔记</span>
+              {highlights.length > 0 && <span className="opacity-70">{highlights.length}</span>}
+            </ToolBtn>
+
+            <ToolBtn active={activeDrawer === 'glossary'} title="本书术语表 (G)" onClick={() => toggleDrawer('glossary')}>
+              <span>术语</span>
+              {glossaryDirty ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--r-accent)]" />
+              ) : glossary.length > 0 ? (
+                <span className="opacity-70">{glossary.length}</span>
+              ) : null}
+            </ToolBtn>
+
+            <button
+              type="button"
+              onClick={() => updatePref('theme', isDark ? 'paper' : 'night')}
+              title={isDark ? '切换日光纸面' : '切换暗房墨夜'}
+              className="inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center border border-[var(--r-hairline)] text-[var(--r-muted)] transition hover:border-[var(--r-hairline-strong)] hover:text-[var(--r-ink)]"
+            >
+              {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            </button>
+
+            <div className="relative">
+              <ToolBtn active={activeDrawer === 'console'} title="调光与排版 (A)" onClick={(e) => { e.stopPropagation(); toggleDrawer('console'); }}>
+                调光
+              </ToolBtn>
+              {activeDrawer === 'console' && (
+                <OpticalConsolePopover
+                  prefs={prefs}
+                  isMobile={false}
+                  isDark={isDark}
+                  onUpdatePref={updatePref}
+                  onClose={() => useReaderStore.setState({ activeDrawer: null })}
+                />
+              )}
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
+      )}
 
       {/* Main Reading Canvas */}
       <main className="relative z-15 flex-1 overflow-hidden">
@@ -867,13 +1032,13 @@ export function ReaderPage() {
       {/* Portaled Chapter Telemetry Opener */}
       {slots &&
         createPortal(
-          <div className="mb-9 select-none">
+          <div className="mb-6 select-none md:mb-9">
             <div className="font-r-mono flex flex-wrap items-center justify-between gap-2 border-b border-[var(--r-hairline)] pb-3 text-[10.5px] tracking-[0.13em] text-[var(--r-muted)] uppercase">
-              <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex min-w-0 items-center gap-2 md:gap-2.5">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--r-accent)]" />
                 <span className="shrink-0 text-[var(--r-ink)]">CH.{String(secIdx).padStart(2, '0')}</span>
                 <span className="opacity-35">/</span>
-                <span className="max-w-[300px] truncate">{bookDetail?.title || ''}</span>
+                <span className="max-w-[180px] truncate sm:max-w-[300px]">{bookDetail?.title || ''}</span>
               </div>
               <div className="flex shrink-0 items-center gap-2.5 tabular-nums">
                 {printPageLabel && <span>{printPageLabel}</span>}
@@ -892,31 +1057,31 @@ export function ReaderPage() {
       {/* Portaled Chapter Transition Footer */}
       {slots &&
         createPortal(
-          <div className="mt-20 border-t border-[var(--r-hairline-strong)] pt-8 select-none">
-            <div className="flex flex-wrap items-end justify-between gap-6">
+          <div className="mt-14 border-t border-[var(--r-hairline-strong)] pt-6 select-none md:mt-20 md:pt-8">
+            <div className="flex flex-col items-stretch justify-between gap-4 sm:flex-row sm:flex-wrap sm:items-end sm:gap-6">
               {prevChapterItem ? (
                 <button
                   type="button"
                   onClick={(e) => { e.stopPropagation(); void engineRef.current?.prevChapter(false); }}
-                  className="font-r-mono max-w-[46%] truncate text-left text-[11px] tracking-[0.08em] text-[var(--r-muted)] uppercase transition hover:text-[var(--r-ink)]"
+                  className="font-r-mono max-w-full truncate py-2 text-left text-[11px] tracking-[0.08em] text-[var(--r-muted)] uppercase transition hover:text-[var(--r-ink)] sm:max-w-[46%] sm:py-0"
                 >
                   ← PREV / {prevChapterItem.title}
                 </button>
               ) : (
-                <span />
+                <span className="hidden sm:inline" />
               )}
 
               {nextChapterItem ? (
                 <button
                   type="button"
                   onClick={(e) => { e.stopPropagation(); void engineRef.current?.nextChapter(); }}
-                  className="group max-w-full border border-[var(--r-hairline-strong)] bg-[var(--r-surface)] px-5 py-3.5 text-left transition hover:border-[var(--r-accent)]"
+                  className="group w-full border border-[var(--r-hairline-strong)] bg-[var(--r-surface)] px-4 py-3.5 text-left transition hover:border-[var(--r-accent)] sm:w-auto sm:max-w-full sm:px-5"
                 >
                   <div className="font-r-mono flex items-center justify-between gap-6 text-[10px] tracking-[0.16em] text-[var(--r-accent)] uppercase">
                     <span>NEXT SEQUENCE · {String(secIdx + 1).padStart(2, '0')}</span>
                     <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-1" />
                   </div>
-                  <div className="font-r-display mt-1.5 max-w-[360px] truncate text-[19px] text-[var(--r-ink)]">
+                  <div className="font-r-display mt-1.5 max-w-full truncate text-[17px] text-[var(--r-ink)] sm:max-w-[360px] sm:text-[19px]">
                     {nextChapterItem.title}
                   </div>
                 </button>
@@ -940,23 +1105,63 @@ export function ReaderPage() {
         />
       )}
 
+      {/* Mobile Bottom Progress & Mode Bar + Ambient Strip */}
+      {isMobile && !bookLoading && !bookError && (
+        <>
+          <MobileReaderBottomBar
+            visible={showMobileBottomBar}
+            chapterPct={chapterPct}
+            totalPct={totalPct}
+            bilingualMode={bilingualMode}
+            veil={prefs.veil}
+            hasPrev={Boolean(prevChapterItem)}
+            hasNext={Boolean(nextChapterItem)}
+            marks={highlightMarks}
+            onPrevChapter={() => void engineRef.current?.prevChapter(false)}
+            onNextChapter={() => void engineRef.current?.nextChapter()}
+            onScrubStart={recordUndoSnapshot}
+            onScrub={(ratio) => engineRef.current?.scrollToChapterRatio(ratio)}
+            onSetMode={handleSetBilingualMode}
+            onToggleVeil={() => updatePref('veil', !prefs.veil)}
+          />
+          {!showMobileBottomBar && !activeDrawer && !selection && !activeFootnote && (
+            <button
+              type="button"
+              aria-label="显示阅读工具栏"
+              onClick={(e) => { e.stopPropagation(); downScrollAccumRef.current = 0; setChromeVisible(true); }}
+              className="fixed inset-x-0 bottom-0 z-30 flex flex-col items-center bg-gradient-to-t from-[var(--r-canvas)] via-[color-mix(in_srgb,var(--r-canvas)_78%,transparent)] to-transparent pb-[max(4px,env(safe-area-inset-bottom))] pt-2.5"
+            >
+              <span className="font-r-mono mb-1 text-[9.5px] tabular-nums tracking-[0.12em] text-[var(--r-muted)] opacity-60">
+                {String(secIdx).padStart(2, '0')}/{String(secTotal).padStart(2, '0')} · {Math.round(chapterPct)}% · 全书 {totalPct}%
+              </span>
+              <span className="block h-[1.5px] w-full bg-[var(--r-hairline)]">
+                <span className="block h-full bg-[var(--r-accent)] transition-[width] duration-100" style={{ width: `${chapterPct}%` }} />
+              </span>
+            </button>
+          )}
+        </>
+      )}
+
       {/* Floating Chapter Translation Cache / Progress Pill */}
-      <ChapterCacheNoticePill
-        cacheStatus={chapterCacheStatus}
-        activeJob={bookDetail?.active_translation_job ?? null}
-        bilingualMode={bilingualMode}
-        isAdmin={isAdmin}
-        onDismiss={() =>
-          useReaderStore.setState((s) => ({
-            chapterCacheStatus: s.chapterCacheStatus ? { ...s.chapterCacheStatus, dismissed: true } : null,
-          }))
-        }
-        onGoAdminBooks={goAdminBooks}
-      />
+      {!(isMobile && (selection || activeFootnote || activeDrawer === 'console' || previousJumpLocator)) && (
+        <ChapterCacheNoticePill
+          cacheStatus={chapterCacheStatus}
+          activeJob={bookDetail?.active_translation_job ?? null}
+          bilingualMode={bilingualMode}
+          isAdmin={isAdmin}
+          bottomClass={floatingBottomCls}
+          onDismiss={() =>
+            useReaderStore.setState((s) => ({
+              chapterCacheStatus: s.chapterCacheStatus ? { ...s.chapterCacheStatus, dismissed: true } : null,
+            }))
+          }
+          onGoAdminBooks={goAdminBooks}
+        />
+      )}
 
       {/* 5-Second Undo Jump Pill */}
       {previousJumpLocator && (
-        <div className="font-r-mono fixed bottom-5 left-5 z-45 flex items-center gap-3 border border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] px-3.5 py-2 text-[11.5px] shadow-xl backdrop-blur-xl">
+        <div className={`font-r-mono fixed ${floatingBottomCls} left-3 z-45 flex items-center gap-3 border border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] px-3.5 py-2 text-[11.5px] shadow-xl backdrop-blur-xl sm:left-5`}>
           <span className="text-[var(--r-muted)]">已跳转位置</span>
           <button
             type="button"
@@ -983,7 +1188,7 @@ export function ReaderPage() {
             type="button"
             aria-label="关闭大图"
             onClick={() => setLightboxImage(null)}
-            className="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center border border-white/20 bg-black/40 text-white hover:bg-white/15"
+            className="absolute top-[max(1rem,env(safe-area-inset-top))] right-[max(1rem,env(safe-area-inset-right))] inline-flex h-10 w-10 items-center justify-center border border-white/20 bg-black/40 text-white hover:bg-white/15"
           >
             <X className="h-5 w-5" />
           </button>
@@ -991,10 +1196,10 @@ export function ReaderPage() {
             src={lightboxImage.src}
             alt={lightboxImage.alt}
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[85vh] max-w-[92vw] object-contain shadow-2xl"
+            className="max-h-[82dvh] max-w-[94vw] object-contain shadow-2xl"
           />
           {lightboxImage.alt && (
-            <div className="mt-3 max-w-2xl text-center text-[13px] text-white/80">{lightboxImage.alt}</div>
+            <div className="mt-3 max-w-2xl pb-[env(safe-area-inset-bottom)] text-center text-[13px] text-white/80">{lightboxImage.alt}</div>
           )}
         </div>
       )}
@@ -1015,41 +1220,65 @@ export function ReaderPage() {
         />
       )}
 
-      {/* Slide-Over Sheet (TOC / HIGHLIGHTS / GLOSSARY) */}
+      {/* Mobile Optical Console Bottom Sheet (rendered outside header so backdrop-filter doesn't trap fixed positioning) */}
+      {isMobile && activeDrawer === 'console' && (
+        <div
+          className="fixed inset-0 z-55 flex items-end bg-black/32 backdrop-blur-[1px]"
+          onClick={() => useReaderStore.setState({ activeDrawer: null })}
+        >
+          <OpticalConsolePopover
+            prefs={prefs}
+            isMobile
+            isDark={isDark}
+            onUpdatePref={updatePref}
+            onClose={() => useReaderStore.setState({ activeDrawer: null })}
+          />
+        </div>
+      )}
+
+      {/* Slide-Over Sheet / Mobile Bottom Sheet (TOC / HIGHLIGHTS / GLOSSARY) */}
       {sheetDrawerOpen && (
         <div
-          className="fixed inset-0 z-55 flex justify-end bg-black/32 backdrop-blur-[1px]"
+          className="fixed inset-0 z-55 flex items-end justify-end bg-black/32 backdrop-blur-[1px] md:items-stretch"
           onClick={() => useReaderStore.setState({ activeDrawer: null })}
         >
           <aside
             aria-label="阅读器索引与笔记抽屉"
             onClick={(e) => e.stopPropagation()}
-            className="flex h-full w-[392px] max-w-[94vw] flex-col border-l border-[var(--r-hairline-strong)] bg-[var(--r-surface)] text-[var(--r-ink)] shadow-2xl"
+            className="flex h-[82dvh] w-full flex-col rounded-t-2xl border-t border-[var(--r-hairline-strong)] bg-[var(--r-surface)] pb-[env(safe-area-inset-bottom)] text-[var(--r-ink)] shadow-2xl md:h-full md:w-[392px] md:max-w-[94vw] md:rounded-none md:border-t-0 md:border-l md:pb-0"
           >
-            <div className="font-r-mono flex h-12 shrink-0 items-center justify-between border-b border-[var(--r-hairline)] px-5 text-[11px] tracking-[0.12em] uppercase">
-              <div className="flex items-center gap-4">
+            <div className="flex justify-center pt-2 pb-0.5 md:hidden">
+              <span className="h-1 w-9 rounded-full bg-[var(--r-hairline-strong)]" />
+            </div>
+            <div className="font-r-mono flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--r-hairline)] px-4 text-[11px] tracking-[0.12em] uppercase md:h-12 md:px-5">
+              <div className="no-scrollbar flex items-center gap-3.5 overflow-x-auto md:gap-4">
                 {([['toc', '目录'], ['highlights', `笔记 (${highlights.length})`], ['glossary', `术语 (${glossary.length})`]] as const).map(
                   ([id, label]) => (
                     <button
                       key={id}
                       type="button"
                       onClick={() => useReaderStore.setState({ activeDrawer: id })}
-                      className={`relative py-1 transition ${
+                      className={`relative shrink-0 whitespace-nowrap py-2 transition md:py-1 ${
                         activeDrawer === id ? 'font-semibold text-[var(--r-accent)]' : 'text-[var(--r-muted)] hover:text-[var(--r-ink)]'
                       }`}
                     >
                       {label}
-                      {activeDrawer === id && <span className="absolute inset-x-0 -bottom-[11px] h-[1.5px] bg-[var(--r-accent)]" />}
+                      {activeDrawer === id && <span className="absolute inset-x-0 bottom-0 h-[1.5px] bg-[var(--r-accent)] md:-bottom-[11px]" />}
                     </button>
                   ),
                 )}
               </div>
-              <button type="button" onClick={() => useReaderStore.setState({ activeDrawer: null })} className="text-[var(--r-muted)] hover:text-[var(--r-ink)]">
+              <button
+                type="button"
+                aria-label="关闭抽屉"
+                onClick={() => useReaderStore.setState({ activeDrawer: null })}
+                className="-mr-2 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[var(--r-muted)] hover:text-[var(--r-ink)]"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 py-4 select-text">
+            <div className="flex-1 overflow-y-auto px-4 py-4 select-text md:px-5">
               {activeDrawer === 'toc' && (
                 <InstrumentTocPanel
                   items={manifestToc}
@@ -1245,6 +1474,148 @@ function VernierScaleRuler({
 }
 
 // ============================================================================
+// Mobile Bottom Progress & Mode Bar
+// ============================================================================
+
+function MobileReaderBottomBar({
+  visible,
+  chapterPct,
+  totalPct,
+  bilingualMode,
+  veil,
+  hasPrev,
+  hasNext,
+  marks,
+  onPrevChapter,
+  onNextChapter,
+  onScrubStart,
+  onScrub,
+  onSetMode,
+  onToggleVeil,
+}: {
+  visible: boolean;
+  chapterPct: number;
+  totalPct: number;
+  bilingualMode: BilingualMode;
+  veil: boolean;
+  hasPrev: boolean;
+  hasNext: boolean;
+  marks: Array<{ highlight: HighlightDto; ratio: number }>;
+  onPrevChapter: () => void;
+  onNextChapter: () => void;
+  onScrubStart: () => void;
+  onScrub: (ratio: number) => void;
+  onSetMode: (mode: BilingualMode) => void;
+  onToggleVeil: () => void;
+}) {
+  const clampedPct = Math.max(0, Math.min(100, chapterPct));
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      aria-label="阅读进度与双语模式栏"
+      className={`fixed inset-x-0 bottom-0 z-40 border-t border-[var(--r-hairline)] bg-[color-mix(in_srgb,var(--r-canvas)_94%,transparent)] pb-[env(safe-area-inset-bottom)] backdrop-blur-md transition-transform duration-200 ${
+        visible ? 'translate-y-0' : 'pointer-events-none translate-y-full'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 px-2 pt-1.5">
+        <button
+          type="button"
+          disabled={!hasPrev}
+          aria-label="上一章"
+          onClick={onPrevChapter}
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--r-muted)] active:bg-[var(--r-subtle)] disabled:opacity-30"
+        >
+          <ChevronLeft className="h-4 w-4" />
+        </button>
+
+        <div className="relative flex h-8 flex-1 items-center">
+          <div className="relative h-[2px] w-full bg-[var(--r-hairline-strong)]">
+            <div className="h-full bg-[var(--r-accent)]" style={{ width: `${clampedPct}%` }} />
+            {marks.map(({ highlight: hl, ratio }) => (
+              <span
+                key={hl.id}
+                className="pointer-events-none absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full"
+                style={{ left: `${Math.max(0, Math.min(100, ratio * 100))}%`, backgroundColor: HIGHLIGHT_COLORS[hl.color].bar }}
+              />
+            ))}
+          </div>
+          <div
+            className="pointer-events-none absolute top-1/2 h-3.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-[2px] border border-[var(--r-accent)] bg-[var(--r-surface)] shadow-xs"
+            style={{ left: `${clampedPct}%` }}
+          />
+          <input
+            type="range"
+            aria-label="本章阅读进度"
+            min={0}
+            max={1000}
+            step={1}
+            value={Math.round(clampedPct * 10)}
+            onPointerDown={onScrubStart}
+            onChange={(e) => onScrub(Number(e.target.value) / 1000)}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
+        </div>
+
+        <button
+          type="button"
+          disabled={!hasNext}
+          aria-label="下一章"
+          onClick={onNextChapter}
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--r-muted)] active:bg-[var(--r-subtle)] disabled:opacity-30"
+        >
+          <ChevronRight className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <div role="tablist" aria-label="双语阅读模式" className="inline-flex flex-1 max-w-[186px] border border-[var(--r-hairline-strong)] bg-[var(--r-surface)]">
+            {BILINGUAL_MODES.map(([m, label], idx) => {
+              const active = bilingualMode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onSetMode(m)}
+                  className={`font-r-mono h-8 flex-1 whitespace-nowrap px-2 text-[11.5px] transition ${idx > 0 ? 'border-l border-[var(--r-hairline)]' : ''} ${
+                    active ? 'bg-[var(--r-accent)] font-semibold text-[var(--r-accent-contrast)]' : 'text-[var(--r-muted)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {bilingualMode === 'dual' && (
+            <button
+              type="button"
+              onClick={onToggleVeil}
+              aria-pressed={veil}
+              title="薄雾显译：轻触译文即可清晰"
+              className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap border px-2.5 text-[11px] transition ${
+                veil
+                  ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] font-medium text-[var(--r-accent)]'
+                  : 'border-[var(--r-hairline)] text-[var(--r-muted)]'
+              }`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${veil ? 'bg-[var(--r-accent)]' : 'bg-[var(--r-muted)] opacity-40'}`} />
+              薄雾
+            </button>
+          )}
+        </div>
+
+        <span className="font-r-mono shrink-0 text-[10.5px] tabular-nums text-[var(--r-muted)]">
+          {Math.round(clampedPct)}%<span className="hidden min-[380px]:inline"> · 全书 {totalPct}%</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
 // Optical Console Popover & SliderRow
 // ============================================================================
 
@@ -1274,12 +1645,12 @@ function SliderRow({
         <span className="text-[var(--r-muted)]">{label}</span>
         <span className="text-[var(--r-accent)]">{display}</span>
       </div>
-      <div className="relative flex h-6 w-full items-center">
-        <div className="h-[1.5px] w-full bg-[var(--r-hairline-strong)]">
+      <div className="relative flex h-9 w-full items-center md:h-6">
+        <div className="h-[2px] w-full bg-[var(--r-hairline-strong)] md:h-[1.5px]">
           <div className="h-full bg-[var(--r-accent)] transition-[width] duration-75" style={{ width: `${pct}%` }} />
         </div>
         <div
-          className="pointer-events-none absolute top-1/2 h-3.5 w-2 -translate-x-1/2 -translate-y-1/2 rounded-[1px] border border-[var(--r-accent)] bg-[var(--r-surface)]"
+          className="pointer-events-none absolute top-1/2 h-4 w-3 -translate-x-1/2 -translate-y-1/2 rounded-[2px] border border-[var(--r-accent)] bg-[var(--r-surface)] shadow-xs md:h-3.5 md:w-2 md:rounded-[1px] md:shadow-none"
           style={{ left: `${pct}%` }}
         />
         <input
@@ -1302,22 +1673,43 @@ function OpticalConsolePopover({
   isMobile,
   isDark,
   onUpdatePref,
+  onClose,
 }: {
   prefs: ReaderPrefs;
   isMobile: boolean;
   isDark: boolean;
   onUpdatePref: <K extends keyof ReaderPrefs>(key: K, value: ReaderPrefs[K]) => void;
+  onClose: () => void;
 }) {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
       className={`font-r-tr ${
-        isMobile ? 'fixed inset-x-3 top-14' : 'absolute top-9 right-0 w-[316px]'
-      } z-55 border border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] p-4 text-[var(--r-ink)] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.34)] backdrop-blur-xl`}
+        isMobile
+          ? 'max-h-[82dvh] w-full overflow-y-auto rounded-t-2xl border-t px-4 pt-2 pb-[calc(env(safe-area-inset-bottom)+16px)]'
+          : 'absolute top-9 right-0 w-[316px] border p-4'
+      } z-55 border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] text-[var(--r-ink)] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.34)] backdrop-blur-xl`}
     >
+      {isMobile && (
+        <div className="mb-2 flex justify-center">
+          <span className="h-1 w-9 rounded-full bg-[var(--r-hairline-strong)]" />
+        </div>
+      )}
       <div className="font-r-mono mb-3 flex items-center justify-between border-b border-[var(--r-hairline)] pb-2 text-[10px] tracking-[0.14em] text-[var(--r-muted)] uppercase">
         <span>OPTICAL CONSOLE</span>
-        <span className="text-[var(--r-accent)]">{isDark ? 'DARKROOM' : 'DAYLIGHT'}</span>
+        <div className="flex items-center gap-2">
+          <span className="text-[var(--r-accent)]">{isDark ? 'DARKROOM' : 'DAYLIGHT'}</span>
+          {isMobile && (
+            <button
+              type="button"
+              aria-label="关闭排版面板"
+              onClick={onClose}
+              className="-mr-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--r-muted)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="mb-3.5 grid grid-cols-4 gap-1.5">
@@ -1344,7 +1736,7 @@ function OpticalConsolePopover({
             key={fid}
             type="button"
             onClick={() => onUpdatePref('font', fid)}
-            className={`border py-1.5 text-[11.5px] transition ${
+            className={`border py-2 text-[12px] transition md:py-1.5 md:text-[11.5px] ${
               prefs.font === fid
                 ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] text-[var(--r-accent)]'
                 : 'border-[var(--r-hairline)] text-[var(--r-muted)] hover:text-[var(--r-ink)]'
@@ -1367,7 +1759,7 @@ function OpticalConsolePopover({
                 key={id}
                 type="button"
                 onClick={() => onUpdatePref('margin', id)}
-                className={`px-2.5 py-0.5 transition ${i > 0 ? 'border-l border-[var(--r-hairline)]' : ''} ${
+                className={`px-3.5 py-1.5 transition md:px-2.5 md:py-0.5 ${i > 0 ? 'border-l border-[var(--r-hairline)]' : ''} ${
                   prefs.margin === id ? 'bg-[var(--r-accent)] text-[var(--r-accent-contrast)]' : 'text-[var(--r-muted)] hover:text-[var(--r-ink)]'
                 }`}
               >
@@ -1382,13 +1774,13 @@ function OpticalConsolePopover({
         <SliderRow label="TR SCALE" display={`${Math.round(prefs.tr_scale * 100)}%`} ariaLabel="译文比例" value={prefs.tr_scale} min={0.8} max={1.0} step={0.01} onChange={(v) => onUpdatePref('tr_scale', v)} />
         <SliderRow label="TR OPACITY" display={`${Math.round(prefs.tr_opacity * 100)}%`} ariaLabel="译文对比度" value={prefs.tr_opacity} min={0.55} max={1.0} step={0.02} onChange={(v) => onUpdatePref('tr_opacity', v)} />
 
-        <label className="flex cursor-pointer items-center justify-between pt-1 text-[12px]">
+        <label className="flex cursor-pointer items-center justify-between gap-3 pt-1.5 text-[12.5px] md:pt-1 md:text-[12px]">
           <span className="text-[var(--r-tr)]">在正文段落下方直接显示笔记</span>
           <input
             type="checkbox"
             checked={prefs.show_inline_notes}
             onChange={(e) => onUpdatePref('show_inline_notes', e.target.checked)}
-            className="accent-[var(--r-accent)]"
+            className="h-4 w-4 shrink-0 accent-[var(--r-accent)] md:h-3.5 md:w-3.5"
           />
         </label>
       </div>
@@ -1427,7 +1819,7 @@ function InstrumentTocPanel({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="检索章节…"
-          className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] py-1.5 pr-3 pl-8 text-[12.5px] outline-none focus:border-[var(--r-accent)]"
+          className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] py-2 pr-3 pl-8 text-base outline-none focus:border-[var(--r-accent)] sm:py-1.5 sm:text-[12.5px]"
         />
       </div>
 
@@ -1453,7 +1845,7 @@ function InstrumentTocPanel({
                 type="button"
                 onClick={() => item.href && onSelect(item.href)}
                 style={{ paddingLeft: `${depth * 14}px` }}
-                className="group flex w-full items-center justify-between gap-3 py-2.5 text-left transition hover:text-[var(--r-accent)]"
+                className="group flex w-full items-center justify-between gap-3 py-3 text-left transition hover:text-[var(--r-accent)] md:py-2.5"
               >
                 <div className="flex min-w-0 items-baseline gap-3">
                   <span className={`font-r-mono text-[10.5px] tabular-nums ${active ? 'text-[var(--r-accent)]' : 'text-[var(--r-muted)]'}`}>
@@ -1578,8 +1970,15 @@ function SelectionHudOverlay({
     );
   };
 
+  const keyboardInset = useKeyboardInset(isMobile && (panel === 'note' || panel === 'glossary'));
+
   const posStyle = useMemo<CSSProperties>(() => {
-    if (isMobile) return {};
+    if (isMobile) {
+      return {
+        bottom: keyboardInset,
+        paddingBottom: keyboardInset > 0 ? 8 : 'env(safe-area-inset-bottom, 0px)',
+      };
+    }
     const hasPanel = Boolean(panel);
     return floatingCardStyle(selection.rect, hasPanel ? 404 : 384, {
       placeBelow: selection.rect.top < 110 || (hasPanel && selection.rect.top < 350),
@@ -1587,7 +1986,7 @@ function SelectionHudOverlay({
       bottomReserve: hasPanel ? 370 : 72,
       gap: 12,
     });
-  }, [isMobile, panel, selection.rect]);
+  }, [isMobile, keyboardInset, panel, selection.rect]);
 
   const aiKind = selection.highlightId
     ? 'AI 语境释义'
@@ -1600,71 +1999,165 @@ function SelectionHudOverlay({
     <div
       onClick={(e) => e.stopPropagation()}
       style={posStyle}
-      className={`fixed z-65 border border-[var(--r-hairline-strong)] border-t-2 border-t-[var(--r-accent)] bg-[var(--r-elevated)] text-[var(--r-ink)] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.34)] backdrop-blur-xl ${
-        isMobile ? 'inset-x-0 bottom-0' : ''
+      className={`fixed z-65 border-t-2 border-t-[var(--r-accent)] bg-[var(--r-elevated)] text-[var(--r-ink)] shadow-[0_28px_72px_-16px_rgba(0,0,0,0.34)] backdrop-blur-xl ${
+        isMobile ? 'inset-x-0 rounded-t-xl' : 'border border-[var(--r-hairline-strong)]'
       }`}
     >
-      <div className="font-r-mono flex items-center justify-between gap-2 overflow-x-auto px-3 py-2.5 text-[11px]">
-        <div className="flex shrink-0 items-center gap-2">
-          {HIGHLIGHT_COLOR_KEYS.map((ck) => {
-            const info = HIGHLIGHT_COLORS[ck];
-            const active = Boolean(selection.highlightId) && selection.color === ck;
-            return (
+      {isMobile ? (
+        <div className="px-3 pt-2 pb-2.5">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <div className="flex items-center gap-0.5">
+              {HIGHLIGHT_COLOR_KEYS.map((ck) => {
+                const info = HIGHLIGHT_COLORS[ck];
+                const active = Boolean(selection.highlightId) && selection.color === ck;
+                return (
+                  <button
+                    key={ck}
+                    type="button"
+                    aria-label={`高亮：${info.label}`}
+                    onClick={() => onApplyColor(ck, noteDraft)}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full active:bg-[var(--r-subtle)]"
+                  >
+                    <span
+                      className="h-5 w-5 rounded-full"
+                      style={{
+                        backgroundColor: info.dot,
+                        boxShadow: active ? '0 0 0 2px var(--r-surface), 0 0 0 3.5px var(--r-ink)' : 'inset 0 0 0 1px rgba(0,0,0,0.12)',
+                      }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-0.5">
+              {selection.highlightId && (
+                <button
+                  type="button"
+                  aria-label="删除划线"
+                  onClick={() => onDeleteHighlight(selection.highlightId!)}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-md text-rose-500 active:bg-rose-500/10"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              )}
               <button
-                key={ck}
                 type="button"
-                title={`高亮：${info.label}`}
-                onClick={() => onApplyColor(ck, noteDraft)}
-                className="h-4 w-4 rounded-full transition-transform hover:scale-120"
-                style={{
-                  backgroundColor: info.dot,
-                  boxShadow: active ? '0 0 0 2px var(--r-surface), 0 0 0 3.5px var(--r-ink)' : 'inset 0 0 0 1px rgba(0,0,0,0.12)',
-                }}
-              />
-            );
-          })}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2.5">
-          <button type="button" onClick={() => void triggerAi()} className="font-semibold text-[var(--r-accent)] hover:underline">
-            AI 释义
-          </button>
-          <button
-            type="button"
-            onClick={() => setPanel(panel === 'note' ? null : 'note')}
-            className={panel === 'note' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
-          >
-            笔记
-          </button>
-          {isAdmin && (
+                aria-label="关闭选区操作栏"
+                onClick={onClose}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md text-[var(--r-muted)] active:bg-[var(--r-subtle)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+          <div className={`font-r-mono grid gap-1.5 text-[12px] ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'}`}>
             <button
               type="button"
-              onClick={() => setPanel(panel === 'glossary' ? null : 'glossary')}
-              className={panel === 'glossary' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
+              onClick={() => void triggerAi()}
+              className={`h-9 whitespace-nowrap rounded-md border font-semibold transition ${
+                panel === 'ai'
+                  ? 'border-[var(--r-accent)] bg-[var(--r-accent)] text-[var(--r-accent-contrast)]'
+                  : 'border-[var(--r-accent)]/40 bg-[var(--r-accent-soft)] text-[var(--r-accent)]'
+              }`}
             >
-              术语
+              AI 释义
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => { copyText(selection.quotedText, '已复制选中原文'); onClose(); }}
-            className="text-[var(--r-muted)] hover:text-[var(--r-ink)]"
-          >
-            复制
-          </button>
-          {selection.highlightId && (
-            <button type="button" title="删除划线" onClick={() => onDeleteHighlight(selection.highlightId!)} className="text-rose-500 hover:opacity-80">
-              <Trash2 className="h-3.5 w-3.5" />
+            <button
+              type="button"
+              onClick={() => setPanel(panel === 'note' ? null : 'note')}
+              className={`h-9 whitespace-nowrap rounded-md border transition ${
+                panel === 'note'
+                  ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] font-semibold text-[var(--r-accent)]'
+                  : 'border-[var(--r-hairline-strong)] bg-[var(--r-surface)] text-[var(--r-ink)]'
+              }`}
+            >
+              笔记
             </button>
-          )}
-          <button type="button" onClick={onClose} className="text-[var(--r-muted)] hover:text-[var(--r-ink)]">
-            <X className="h-3.5 w-3.5" />
-          </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setPanel(panel === 'glossary' ? null : 'glossary')}
+                className={`h-9 whitespace-nowrap rounded-md border transition ${
+                  panel === 'glossary'
+                    ? 'border-[var(--r-accent)] bg-[var(--r-accent-soft)] font-semibold text-[var(--r-accent)]'
+                    : 'border-[var(--r-hairline-strong)] bg-[var(--r-surface)] text-[var(--r-ink)]'
+                }`}
+              >
+                术语
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => { copyText(selection.quotedText, '已复制选中原文'); onClose(); }}
+              className="h-9 whitespace-nowrap rounded-md border border-[var(--r-hairline-strong)] bg-[var(--r-surface)] text-[var(--r-muted)]"
+            >
+              复制
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="font-r-mono flex items-center justify-between gap-2 overflow-x-auto px-3 py-2.5 text-[11px]">
+          <div className="flex shrink-0 items-center gap-2">
+            {HIGHLIGHT_COLOR_KEYS.map((ck) => {
+              const info = HIGHLIGHT_COLORS[ck];
+              const active = Boolean(selection.highlightId) && selection.color === ck;
+              return (
+                <button
+                  key={ck}
+                  type="button"
+                  title={`高亮：${info.label}`}
+                  onClick={() => onApplyColor(ck, noteDraft)}
+                  className="h-4 w-4 rounded-full transition-transform hover:scale-120"
+                  style={{
+                    backgroundColor: info.dot,
+                    boxShadow: active ? '0 0 0 2px var(--r-surface), 0 0 0 3.5px var(--r-ink)' : 'inset 0 0 0 1px rgba(0,0,0,0.12)',
+                  }}
+                />
+              );
+            })}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button type="button" onClick={() => void triggerAi()} className="font-semibold text-[var(--r-accent)] hover:underline">
+              AI 释义
+            </button>
+            <button
+              type="button"
+              onClick={() => setPanel(panel === 'note' ? null : 'note')}
+              className={panel === 'note' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
+            >
+              笔记
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setPanel(panel === 'glossary' ? null : 'glossary')}
+                className={panel === 'glossary' ? 'font-semibold text-[var(--r-ink)] underline' : 'text-[var(--r-tr)] hover:text-[var(--r-ink)]'}
+              >
+                术语
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => { copyText(selection.quotedText, '已复制选中原文'); onClose(); }}
+              className="text-[var(--r-muted)] hover:text-[var(--r-ink)]"
+            >
+              复制
+            </button>
+            {selection.highlightId && (
+              <button type="button" title="删除划线" onClick={() => onDeleteHighlight(selection.highlightId!)} className="text-rose-500 hover:opacity-80">
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button type="button" onClick={onClose} className="text-[var(--r-muted)] hover:text-[var(--r-ink)]">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {panel === 'ai' && (
-        <div className="max-h-[340px] overflow-y-auto border-t border-[var(--r-hairline)] p-4 select-text">
+        <div className="max-h-[48dvh] overflow-y-auto border-t border-[var(--r-hairline)] p-4 select-text md:max-h-[340px]">
           <div className="font-r-mono mb-2 flex items-center justify-between text-[10px] tracking-[0.14em] text-[var(--r-accent)] uppercase">
             <span>● {aiKind}</span>
             {aiStreaming && <span>STREAMING…</span>}
@@ -1698,15 +2191,15 @@ function SelectionHudOverlay({
 
           {aiText && !aiStreaming && (
             <div className="mt-3.5 flex flex-wrap items-center gap-2.5 border-t border-[var(--r-hairline)] pt-3 text-[11.5px]">
-              <button type="button" onClick={() => onSaveNote(aiText)} className="bg-[var(--r-accent)] px-3 py-1 font-medium text-[var(--r-accent-contrast)]">
+              <button type="button" onClick={() => onSaveNote(aiText)} className="bg-[var(--r-accent)] px-3 py-1.5 font-medium text-[var(--r-accent-contrast)] md:py-1">
                 存为文内笔记
               </button>
               {isAdmin && (
-                <button type="button" onClick={() => setPanel('glossary')} className="border border-[var(--r-hairline-strong)] px-2.5 py-1 text-[var(--r-ink)] hover:border-[var(--r-accent)]">
+                <button type="button" onClick={() => setPanel('glossary')} className="border border-[var(--r-hairline-strong)] px-2.5 py-1.5 text-[var(--r-ink)] hover:border-[var(--r-accent)] md:py-1">
                   加入术语表
                 </button>
               )}
-              <button type="button" onClick={() => copyText(aiText, '已复制 AI 释义')} className="ml-auto text-[var(--r-muted)] hover:text-[var(--r-ink)]">
+              <button type="button" onClick={() => copyText(aiText, '已复制 AI 释义')} className="ml-auto py-1 text-[var(--r-muted)] hover:text-[var(--r-ink)] md:py-0">
                 复制释义
               </button>
             </div>
@@ -1715,8 +2208,10 @@ function SelectionHudOverlay({
       )}
 
       {panel === 'note' && (
-        <div className="border-t border-[var(--r-hairline)] p-4 select-text">
-          <div className="mb-1.5 text-[11.5px] text-[var(--r-muted)]">保存后将直接显示在该段落下方（⌘↵ 保存）</div>
+        <div className="max-h-[55dvh] overflow-y-auto border-t border-[var(--r-hairline)] p-4 select-text md:max-h-none">
+          <div className="mb-1.5 text-[11.5px] text-[var(--r-muted)]">
+            保存后将直接显示在该段落下方<span className="hidden md:inline">（⌘↵ 保存）</span>
+          </div>
           <textarea
             autoFocus
             rows={3}
@@ -1729,11 +2224,11 @@ function SelectionHudOverlay({
               }
             }}
             placeholder="写下你的批注、翻译商榷或思考…"
-            className="w-full resize-y border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] p-2.5 text-[13px] leading-relaxed text-[var(--r-ink)] outline-none focus:border-[var(--r-accent)]"
+            className="w-full resize-y border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] p-2.5 text-base leading-relaxed text-[var(--r-ink)] outline-none focus:border-[var(--r-accent)] md:text-[13px]"
           />
           <div className="font-r-mono mt-2.5 flex justify-end gap-2.5 text-[11.5px]">
-            <button type="button" onClick={onClose} className="px-2.5 py-1 text-[var(--r-muted)] hover:text-[var(--r-ink)]">CANCEL</button>
-            <button type="button" onClick={() => onSaveNote(noteDraft)} className="bg-[var(--r-accent)] px-3.5 py-1 font-medium text-[var(--r-accent-contrast)]">
+            <button type="button" onClick={onClose} className="px-3 py-2 text-[var(--r-muted)] hover:text-[var(--r-ink)] md:px-2.5 md:py-1">CANCEL</button>
+            <button type="button" onClick={() => onSaveNote(noteDraft)} className="bg-[var(--r-accent)] px-4 py-2 font-medium text-[var(--r-accent-contrast)] md:px-3.5 md:py-1">
               SAVE NOTE
             </button>
           </div>
@@ -1741,14 +2236,14 @@ function SelectionHudOverlay({
       )}
 
       {isAdmin && panel === 'glossary' && (
-        <div className="space-y-2.5 border-t border-[var(--r-hairline)] p-4 select-text">
+        <div className="max-h-[55dvh] space-y-2.5 overflow-y-auto border-t border-[var(--r-hairline)] p-4 select-text md:max-h-none">
           <div className="font-r-mono text-[11px] tracking-[0.1em] text-[var(--r-muted)] uppercase">REGISTER GLOSSARY TERM</div>
           <input
             type="text"
             value={glossSrc}
             onChange={(e) => setGlossSrc(e.target.value)}
             placeholder="英文原词"
-            className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--r-accent)]"
+            className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] px-2.5 py-2 text-base outline-none focus:border-[var(--r-accent)] md:py-1.5 md:text-[13px]"
           />
           <input
             autoFocus
@@ -1757,11 +2252,11 @@ function SelectionHudOverlay({
             value={glossTgt}
             onChange={(e) => setGlossTgt(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submitGlossary(); } }}
-            className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--r-accent)]"
+            className="w-full border border-[var(--r-hairline-strong)] bg-[var(--r-canvas)] px-2.5 py-2 text-base outline-none focus:border-[var(--r-accent)] md:py-1.5 md:text-[13px]"
           />
           <div className="font-r-mono flex justify-end gap-2.5 pt-1 text-[11.5px]">
-            <button type="button" onClick={onClose} className="px-2.5 py-1 text-[var(--r-muted)]">CANCEL</button>
-            <button type="button" onClick={submitGlossary} className="bg-[var(--r-accent)] px-3.5 py-1 font-medium text-[var(--r-accent-contrast)]">
+            <button type="button" onClick={onClose} className="px-3 py-2 text-[var(--r-muted)] md:px-2.5 md:py-1">CANCEL</button>
+            <button type="button" onClick={submitGlossary} className="bg-[var(--r-accent)] px-4 py-2 font-medium text-[var(--r-accent-contrast)] md:px-3.5 md:py-1">
               REGISTER
             </button>
           </div>
@@ -1792,18 +2287,25 @@ function FootnoteHudCard({
     <div
       onClick={(e) => e.stopPropagation()}
       style={posStyle}
-      className={`fixed z-60 border border-[var(--r-hairline-strong)] border-l-2 border-l-[var(--r-accent)] bg-[var(--r-elevated)] p-4 text-[var(--r-ink)] shadow-2xl backdrop-blur-xl ${
-        isMobile ? 'inset-x-0 bottom-0' : ''
+      className={`fixed z-60 bg-[var(--r-elevated)] p-4 text-[var(--r-ink)] shadow-2xl backdrop-blur-xl ${
+        isMobile
+          ? 'inset-x-0 bottom-0 rounded-t-xl border-t-2 border-t-[var(--r-accent)] pb-[calc(env(safe-area-inset-bottom)+16px)]'
+          : 'border border-[var(--r-hairline-strong)] border-l-2 border-l-[var(--r-accent)]'
       }`}
     >
       <div className="font-r-mono mb-2 flex items-center justify-between text-[10px] tracking-[0.14em] text-[var(--r-accent)] uppercase">
         <span>ANNOTATION // NOTE</span>
-        <button type="button" onClick={onClose} className="text-[var(--r-muted)] hover:text-[var(--r-ink)]">
-          <X className="h-3.5 w-3.5" />
+        <button
+          type="button"
+          aria-label="关闭脚注"
+          onClick={onClose}
+          className="-mr-1.5 inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--r-muted)] hover:text-[var(--r-ink)] md:mr-0 md:h-auto md:w-auto"
+        >
+          <X className="h-4 w-4 md:h-3.5 md:w-3.5" />
         </button>
       </div>
       <div
-        className="font-r-orig max-h-[38vh] overflow-y-auto text-[13.5px] leading-[1.7] text-[var(--r-tr)] select-text [&_p]:mb-2 [&_p:last-child]:mb-0"
+        className="font-r-orig max-h-[45dvh] overflow-y-auto text-[13.5px] leading-[1.7] text-[var(--r-tr)] select-text md:max-h-[38vh] [&_p]:mb-2 [&_p:last-child]:mb-0"
         dangerouslySetInnerHTML={{ __html: footnote.html }}
       />
     </div>
@@ -1815,6 +2317,7 @@ function ChapterCacheNoticePill({
   activeJob,
   bilingualMode,
   isAdmin,
+  bottomClass,
   onDismiss,
   onGoAdminBooks,
 }: {
@@ -1822,6 +2325,7 @@ function ChapterCacheNoticePill({
   activeJob: ActiveTranslationJobSummary | null;
   bilingualMode: BilingualMode;
   isAdmin: boolean;
+  bottomClass: string;
   onDismiss: () => void;
   onGoAdminBooks: () => void;
 }) {
@@ -1849,19 +2353,25 @@ function ChapterCacheNoticePill({
   }
 
   return (
-    <div className="fixed bottom-5 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 border border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] px-3.5 py-1.5 text-[12px] shadow-xl backdrop-blur-xl">
+    <div className={`fixed ${bottomClass} left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 border border-[var(--r-hairline-strong)] bg-[var(--r-elevated)] px-3 py-1.5 text-[12px] shadow-xl backdrop-blur-xl transition-[bottom] duration-200 sm:gap-2.5 sm:px-3.5`}>
       {jobActive && <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--r-accent)]" />}
-      <span className={`truncate ${jobActive ? '' : 'text-[var(--r-tr)]'}`}>{content}</span>
+      <span className={`min-w-0 truncate ${jobActive ? '' : 'text-[var(--r-tr)]'}`}>{content}</span>
       {!jobActive && isAdmin && (
         <button
           type="button"
           onClick={onGoAdminBooks}
-          className="inline-flex shrink-0 items-center gap-1 bg-[var(--r-accent-soft)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--r-accent)] hover:opacity-85"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap bg-[var(--r-accent-soft)] px-2 py-1 text-[11.5px] font-medium text-[var(--r-accent)] hover:opacity-85 sm:px-2.5 sm:py-0.5"
         >
-          前往管理后台翻译 <ArrowRight className="h-3 w-3" />
+          前往<span className="hidden sm:inline">管理</span>后台<span className="hidden sm:inline">翻译</span> <ArrowRight className="h-3 w-3" />
         </button>
       )}
-      <button type="button" onClick={onDismiss} title="暂时隐藏提示" className="text-[var(--r-muted)] hover:text-[var(--r-ink)]">
+      <button
+        type="button"
+        onClick={onDismiss}
+        title="暂时隐藏提示"
+        aria-label="暂时隐藏提示"
+        className="-mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--r-muted)] hover:text-[var(--r-ink)] sm:mr-0 sm:h-auto sm:w-auto"
+      >
         <X className="h-3.5 w-3.5" />
       </button>
     </div>

@@ -97,7 +97,9 @@ export interface ReaderCallbacks {
   onImageClick?: (event: ImageClickEvent) => void;
   onInternalJump?: () => void;
   /** Plain tap on the reading canvas (no link, image or highlight hit). */
-  onTapZone?: () => void;
+  onTapZone?: (info?: { toggledVeil?: boolean }) => void;
+  /** Fired on user scroll frames with latest scroll metrics and delta since previous scroll/jump. */
+  onScroll?: (info: { scrollTop: number; maxScroll: number; deltaY: number }) => void;
 }
 
 /** Mirrors Rust `normalize_rel_href` so `spine_href` matches backend 100%. */

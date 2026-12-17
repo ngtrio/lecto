@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import {
-  AlertTriangle, BookOpen, ChevronDown, Columns2, Loader2, MoreHorizontal, Pencil,
+  AlertTriangle, BookOpen, ChevronDown, Columns2, Loader2, Menu, MoreHorizontal, Pencil,
   Play, RotateCcw, Rows2, Search, SlidersHorizontal, Sparkles, Square, Trash2, Upload, X,
 } from 'lucide-react';
 import { BookCover } from '@/components/BookCover';
 import { GlossaryEditor } from '@/components/GlossaryEditor';
-import { useToastMutation } from '@/components/shared';
+import { useEscapeKey, useToastMutation } from '@/components/shared';
 import {
   api, type AdminBookWorkbenchDto, type AdminChapterProofDto,
   type AdminWorkbenchChapterDto, type BookSummaryDto,
@@ -64,6 +64,8 @@ export function AdminBooksWorkbench({
   const [bookSearch, setBookSearch] = useState('');
   const [rightSurface, setRightSurface] = useState<'manuscript' | 'brief'>('manuscript');
   const [hoveredSegHref, setHoveredSegHref] = useState<string | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  useEscapeKey(mobileNavOpen, () => setMobileNavOpen(false));
 
   const activeBookSummary = books.find((b) => b.id === selectedBookId) ?? books[0] ?? null;
   const activeBookId = activeBookSummary?.id ?? null;
@@ -149,7 +151,7 @@ export function AdminBooksWorkbench({
   const startChaptersMut = useToastMutation({
     mutationFn: api.adminCreateTranslationJob,
     successMessage: (job) => `已启动翻译（目标 ${job.total_chapters} 章）`,
-    onSuccess: (job) => { invalidateBook(job.book_id); setRightSurface('manuscript'); },
+    onSuccess: (job) => { invalidateBook(job.book_id); setRightSurface('manuscript'); setMobileNavOpen(false); },
   });
 
   const stopJobMut = useToastMutation({
@@ -167,9 +169,9 @@ export function AdminBooksWorkbench({
 
   if (books.length === 0) {
     return (
-      <div {...dropHandlers} className="flex h-full flex-col items-center justify-center p-8 text-center">
+      <div {...dropHandlers} className="flex h-full flex-col items-center justify-center p-4 text-center sm:p-8">
         {fileInput}
-        <div className={`w-full max-w-[460px] rounded-2xl border-2 border-dashed p-10 transition ${dragOver ? 'border-[var(--accent)] bg-[var(--accent-soft)]/40' : 'border-[var(--border-strong)] bg-[var(--bg-surface)]'}`}>
+        <div className={`w-full max-w-[460px] rounded-2xl border-2 border-dashed p-6 transition sm:p-10 ${dragOver ? 'border-[var(--accent)] bg-[var(--accent-soft)]/40' : 'border-[var(--border-strong)] bg-[var(--bg-surface)]'}`}>
           <Upload className="mx-auto h-8 w-8 text-[var(--accent)]" />
           <h2 className="font-editorial mt-3 text-[20px] font-semibold">导入第一本 EPUB 电子书</h2>
           <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">拖拽 `.epub` 文件至此，或点击下方按钮选择文件。原书文件 100% 不可变只读，译文按章共享缓存。</p>
@@ -192,7 +194,7 @@ export function AdminBooksWorkbench({
   const filteredBooks = books.filter((b) => !q || b.title.toLowerCase().includes(q) || b.authors.toLowerCase().includes(q));
   const inspectedChapter = bodyChapters.find((c) => c.spine_href === hoveredSegHref) ?? focusedChapter;
 
-  const focusChapter = (href: string) => { setRequestedHref(href); setRightSurface('manuscript'); };
+  const focusChapter = (href: string) => { setRequestedHref(href); setRightSurface('manuscript'); setMobileNavOpen(false); };
   const toggleMenu = (m: 'books' | 'overflow') => setOpenMenu((cur) => (cur === m ? null : m));
   const toggleChapter = (href: string) => setSelectedHrefs((cur) => (cur?.includes(href) ? cur.filter((h) => h !== href) : [...(cur ?? []), href]));
 
@@ -245,7 +247,22 @@ export function AdminBooksWorkbench({
         </div>
       )}
 
-      <aside className="flex w-[262px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]/55">
+      {mobileNavOpen && <div className="fixed inset-0 z-40 bg-black/35 lg:hidden" onClick={() => setMobileNavOpen(false)} />}
+
+      <aside
+        aria-label="书籍与章节列表"
+        className={`${
+          mobileNavOpen
+            ? 'fixed inset-y-0 left-0 z-50 flex w-[300px] max-w-[88vw] bg-[var(--bg-sidebar)] pl-[env(safe-area-inset-left)] pt-[env(safe-area-inset-top)] shadow-2xl'
+            : 'hidden'
+        } shrink-0 flex-col border-r border-[var(--border-hairline)] lg:static lg:z-auto lg:flex lg:w-[262px] lg:max-w-none lg:bg-[var(--bg-sidebar)]/55 lg:pl-0 lg:pt-0 lg:shadow-none`}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-3 py-2 lg:hidden">
+          <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">书目与章节</span>
+          <button type="button" aria-label="关闭书目与章节抽屉" onClick={() => setMobileNavOpen(false)} className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
         <div data-menu-root className="relative flex items-center gap-1.5 border-b border-[var(--border-hairline)] px-2.5 py-2">
           <button type="button" onClick={() => toggleMenu('books')} className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-left hover:border-[var(--border-strong)]">
             <div className="h-[30px] w-[21px] shrink-0 overflow-hidden rounded-[2px] shadow-xs">
@@ -268,7 +285,7 @@ export function AdminBooksWorkbench({
             <div className="absolute inset-x-2.5 top-[54px] z-30 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1.5 shadow-xl">
               <div className="relative px-2 pb-1.5">
                 <Search className="pointer-events-none absolute left-4 top-1/2 h-3 w-3 -translate-y-[calc(50%+3px)] text-[var(--ink-muted)]" />
-                <input value={bookSearch} onChange={(e) => setBookSearch(e.target.value)} placeholder={`筛选 ${books.length} 本书…`} className="lecto-input h-7 pl-6 pr-2 text-[11.5px]" />
+                <input value={bookSearch} onChange={(e) => setBookSearch(e.target.value)} placeholder={`筛选 ${books.length} 本书…`} className="lecto-input h-9 pl-6 pr-2 sm:h-7 sm:text-[11.5px]" />
               </div>
               <div className="max-h-[300px] divide-y divide-[var(--border-hairline)]/60 overflow-y-auto">
                 {filteredBooks.map((b) => {
@@ -304,7 +321,7 @@ export function AdminBooksWorkbench({
         <div className="border-b border-[var(--border-hairline)] px-2.5 py-2">
           <button
             type="button"
-            onClick={() => setRightSurface((s) => (s === 'brief' ? 'manuscript' : 'brief'))}
+            onClick={() => { setRightSurface((s) => (s === 'brief' ? 'manuscript' : 'brief')); setMobileNavOpen(false); }}
             className={`w-full rounded-md border px-2.5 py-1.5 text-left transition ${rightSurface === 'brief' ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50' : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'}`}
           >
             <div className="flex items-center justify-between text-[11.5px]">
@@ -339,8 +356,8 @@ export function AdminBooksWorkbench({
               const isFocused = focusedChapter?.spine_href === ch.spine_href && rightSurface === 'manuscript';
               const pct = pctOf(ch.completed_blocks, ch.total_blocks);
               return (
-                <div key={ch.spine_href} className={`flex items-center gap-1.5 rounded px-1.5 py-1.5 transition ${isFocused ? 'bg-[var(--bg-surface)] shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-[var(--bg-hover)]/45'}`}>
-                  <input type="checkbox" disabled={ch.auto_skip} checked={!ch.auto_skip && checked} onChange={() => toggleChapter(ch.spine_href)} className="h-3 w-3 shrink-0 cursor-pointer accent-[var(--accent)] disabled:opacity-20" />
+                <div key={ch.spine_href} className={`flex items-center gap-2 rounded px-1.5 py-2.5 transition lg:gap-1.5 lg:py-1.5 ${isFocused ? 'bg-[var(--bg-surface)] shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-[var(--bg-hover)]/45'}`}>
+                  <input type="checkbox" disabled={ch.auto_skip} checked={!ch.auto_skip && checked} onChange={() => toggleChapter(ch.spine_href)} className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)] disabled:opacity-20 lg:h-3 lg:w-3" />
                   <button type="button" onClick={() => focusChapter(ch.spine_href)} className="flex min-w-0 flex-1 items-center justify-between gap-1 text-left">
                     <div className="flex min-w-0 items-center gap-1">
                       {!ch.auto_skip && <span className={`w-[22px] shrink-0 font-mono text-[10px] ${isFocused ? 'font-semibold text-[var(--accent)]' : 'text-[var(--ink-muted)]'}`}>C{bodyIndexMap.get(ch.spine_href)}</span>}
@@ -366,17 +383,17 @@ export function AdminBooksWorkbench({
           )}
         </div>
 
-        <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5 py-2.5">
+        <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-2.5 pb-[calc(env(safe-area-inset-bottom)+10px)] pt-2.5 lg:pb-2.5">
           {!aiReady ? (
-            <button type="button" onClick={onOpenAiTab} className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[12px] font-medium text-[var(--accent)]">
+            <button type="button" onClick={() => { setMobileNavOpen(false); onOpenAiTab(); }} className="flex h-10 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[12px] font-medium text-[var(--accent)] lg:h-8">
               <Sparkles className="h-3.5 w-3.5" /> 先配置全局 AI 接口
             </button>
           ) : workbench?.status === 'running' ? (
-            <button type="button" disabled={stopJobMut.isPending} onClick={() => stopJobMut.mutate(workbench.book_id)} className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[12px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50">
+            <button type="button" disabled={stopJobMut.isPending} onClick={() => stopJobMut.mutate(workbench.book_id)} className="flex h-10 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[12px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50 lg:h-8">
               <Square className="h-3 w-3 fill-current" /> 停止翻译
             </button>
           ) : (
-            <button type="button" disabled={!selectedBodyChapters.length || startChaptersMut.isPending} onClick={() => launchSelected()} className="lecto-btn-ink flex h-8 w-full items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition hover:opacity-90 disabled:opacity-40">
+            <button type="button" disabled={!selectedBodyChapters.length || startChaptersMut.isPending} onClick={() => launchSelected()} className="lecto-btn-ink flex h-10 w-full items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition hover:opacity-90 disabled:opacity-40 lg:h-8">
               {startChaptersMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
               {startButtonLabel}
             </button>
@@ -385,7 +402,33 @@ export function AdminBooksWorkbench({
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
-        <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-5 py-2">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)]/70 px-3 py-2 lg:hidden">
+          <button
+            type="button"
+            aria-label="打开书目与章节抽屉"
+            onClick={() => setMobileNavOpen(true)}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-left"
+          >
+            <Menu className="h-4 w-4 shrink-0 text-[var(--ink-secondary)]" />
+            <div className="h-[26px] w-[18px] shrink-0 overflow-hidden rounded-[2px] shadow-xs">
+              {activeBookSummary && <BookCover bookId={activeBookSummary.id} title={activeBookSummary.title} authors={activeBookSummary.authors} coverUrl={activeBookSummary.cover_url} compact />}
+            </div>
+            <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">{activeBookSummary?.title}</span>
+            <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">选书/目录</span>
+          </button>
+          <button
+            type="button"
+            disabled={uploading}
+            aria-label="导入 EPUB 书籍"
+            title="导入 EPUB 书籍"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] disabled:opacity-50"
+          >
+            {uploading ? <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" /> : <Upload className="h-4 w-4" />}
+          </button>
+        </div>
+
+        <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 sm:px-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-[11.5px] tabular-nums">
               <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${workbench?.status === 'ready' ? 'bg-[var(--success-soft)] text-[var(--success)]' : 'bg-[var(--accent-soft)] text-[var(--accent)]'}`}>{totalPct}%</span>
@@ -411,12 +454,12 @@ export function AdminBooksWorkbench({
 
               {activeBookSummary && (
                 <>
-                  <button type="button" onClick={() => navigate({ to: '/read/$bookId', params: { bookId: activeBookSummary.id } })} className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
-                    <BookOpen className="h-3 w-3" /> 去前台阅读
+                  <button type="button" onClick={() => navigate({ to: '/read/$bookId', params: { bookId: activeBookSummary.id } })} className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] sm:h-auto">
+                    <BookOpen className="h-3 w-3" /> <span className="hidden sm:inline">去前台</span>阅读
                   </button>
 
                   <div data-menu-root className="relative">
-                    <button type="button" title="书籍管理" onClick={() => toggleMenu('overflow')} className="inline-flex h-6 w-6 items-center justify-center rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
+                    <button type="button" title="书籍管理" aria-label="书籍管理" onClick={() => toggleMenu('overflow')} className="inline-flex h-7 w-7 items-center justify-center rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] sm:h-6 sm:w-6">
                       <MoreHorizontal className="h-3.5 w-3.5" />
                     </button>
                     {openMenu === 'overflow' && (
@@ -438,7 +481,7 @@ export function AdminBooksWorkbench({
 
           {bodyChapters.length > 0 && (
             <div className="mt-2 border-t border-[var(--border-hairline)]/65 pt-2">
-              <div className="flex items-end gap-1 overflow-x-auto pb-0.5" onMouseLeave={() => setHoveredSegHref(null)}>
+              <div className="no-scrollbar flex items-end gap-1 overflow-x-auto pb-0.5" onMouseLeave={() => setHoveredSegHref(null)}>
                 {bodyChapters.map((ch, idx) => {
                   const pct = pctOf(ch.completed_blocks, ch.total_blocks);
                   const isFocused = focusedChapter?.spine_href === ch.spine_href && rightSurface === 'manuscript';
@@ -449,7 +492,7 @@ export function AdminBooksWorkbench({
                       style={{ flexGrow: Math.max(1, ch.total_blocks), flexBasis: 0 }}
                       onMouseEnter={() => setHoveredSegHref(ch.spine_href)}
                       onClick={() => focusChapter(ch.spine_href)}
-                      className={`flex min-w-[32px] flex-col rounded-[3px] px-1 py-1 text-left transition ${isFocused ? 'bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--accent)]/55' : hoveredSegHref === ch.spine_href ? 'bg-[var(--bg-surface)]/80 ring-1 ring-[var(--border-strong)]' : 'hover:bg-[var(--bg-surface)]/60'}`}
+                      className={`flex min-w-[42px] flex-col rounded-[3px] px-1 py-1.5 text-left transition sm:min-w-[32px] sm:py-1 ${isFocused ? 'bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--accent)]/55' : hoveredSegHref === ch.spine_href ? 'bg-[var(--bg-surface)]/80 ring-1 ring-[var(--border-strong)]' : 'hover:bg-[var(--bg-surface)]/60'}`}
                     >
                       <div className="mb-1 flex items-center justify-between gap-0.5 font-mono text-[9.5px] leading-none tabular-nums">
                         <span className={isFocused ? 'font-semibold text-[var(--accent)]' : 'text-[var(--ink-muted)]'}>C{idx + 1}</span>
@@ -543,7 +586,7 @@ function ManuscriptProofSurface({
   const facing = layout === 'facing';
 
   return (
-    <div className="mx-auto w-full px-5 py-4 pb-20">
+    <div className="mx-auto w-full px-3.5 pb-[calc(env(safe-area-inset-bottom)+56px)] pt-4 sm:px-5 sm:pb-20">
       <div className={`mx-auto ${facing ? 'max-w-[1160px]' : 'max-w-[800px]'}`}>
         <header className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
           <div className="flex min-w-0 flex-wrap items-baseline gap-2.5">
@@ -561,7 +604,7 @@ function ManuscriptProofSurface({
                 <Play className="h-2.5 w-2.5" /> {doneCount > 0 ? `补翻本章 ${pendingCount} 段` : '翻译本章'}
               </button>
             )}
-            <button type="button" onClick={() => setLayout((l) => (l === 'facing' ? 'interleaved' : 'facing'))} className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]">
+            <button type="button" onClick={() => setLayout((l) => (l === 'facing' ? 'interleaved' : 'facing'))} className="hidden items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] md:inline-flex">
               {facing ? <><Columns2 className="h-3 w-3" /> 对开书页</> : <><Rows2 className="h-3 w-3" /> 段间双语</>}
             </button>
           </div>
@@ -611,7 +654,7 @@ function ManuscriptProofSurface({
                     ) : (
                       <div className="relative">
                         <p className={`m-0 text-[13.5px] leading-[1.68] ${facing ? 'text-[var(--ink-primary)]' : 'text-[var(--ink-secondary)]'}`}>{p.translated}</p>
-                        <button type="button" disabled={isRetrying} onClick={retry} title="带前后文重翻此段" className="pointer-events-none absolute -right-1 -top-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition hover:border-[var(--accent)] hover:text-[var(--accent)] group-hover:pointer-events-auto group-hover:opacity-100 disabled:opacity-70">
+                        <button type="button" disabled={isRetrying} onClick={retry} title="带前后文重翻此段" className="pointer-events-none absolute -right-1 -top-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition hover:border-[var(--accent)] hover:text-[var(--accent)] group-hover:pointer-events-auto group-hover:opacity-100 disabled:opacity-70 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:static [@media(hover:none)]:mt-1.5 [@media(hover:none)]:inline-flex [@media(hover:none)]:px-2 [@media(hover:none)]:py-1 [@media(hover:none)]:text-[11px] [@media(hover:none)]:opacity-85">
                           {isRetrying ? '重翻中…' : '重翻'}
                         </button>
                       </div>
@@ -688,7 +731,7 @@ function BriefAndGlossarySurface({
   });
 
   return (
-    <div className="mx-auto max-w-[980px] px-5 py-5 pb-20">
+    <div className="mx-auto max-w-[980px] px-3.5 pb-[calc(env(safe-area-inset-bottom)+56px)] pt-5 sm:px-5 sm:pb-20">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
         <div>
           <h2 className="font-editorial text-[19px] font-semibold">本书定调与术语表</h2>
@@ -708,7 +751,7 @@ function BriefAndGlossarySurface({
               <button key={tpl.label} type="button" onClick={() => setBriefDraft(tpl.text)} className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11.5px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]">+ {tpl.label}</button>
             ))}
           </div>
-          <textarea value={briefDraft} onChange={(e) => setBriefDraft(e.target.value)} rows={4} placeholder="简述本书题材、时代背景、人称敬称或文风要求…" className="lecto-input resize-none text-[12.5px] leading-[1.6]" />
+          <textarea value={briefDraft} onChange={(e) => setBriefDraft(e.target.value)} rows={4} placeholder="简述本书题材、时代背景、人称敬称或文风要求…" className="lecto-input resize-none leading-[1.6] sm:text-[12.5px]" />
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" disabled={saveBriefMut.isPending} onClick={() => saveBriefMut.mutate()} className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50">
               {saveBriefMut.isPending && <Loader2 className="h-3 w-3 animate-spin" />} 保存本书定调
@@ -728,7 +771,7 @@ function BriefAndGlossarySurface({
           )}
 
           <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3 text-[12px]">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="font-medium text-[var(--ink-secondary)]">翻译策略：≤{workbench.batch_size} 段/批 · 前5滑窗 + 后2预览</span>
               <button type="button" onClick={onOpenAiTab} className="shrink-0 text-[11.5px] text-[var(--accent)] hover:underline">全局 AI 设置 →</button>
             </div>

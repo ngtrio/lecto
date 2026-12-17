@@ -31,6 +31,9 @@ const MARGIN_MAX_WIDTH: Record<ReaderMargin, string> = { narrow: '740px', medium
 /** Theme vars that `::highlight()` rules need to resolve from `:root`. */
 const ROOT_MIRRORED_VAR = /^--r-(hl-|accent$|accent-soft$)/;
 
+const hasHighlightApi = () =>
+  typeof CSS !== 'undefined' && 'highlights' in CSS && typeof Highlight !== 'undefined';
+
 function toViewportRect(rect: DOMRect): ViewportRect {
   return {
     left: rect.left,
@@ -122,6 +125,8 @@ export class LectoReaderEngine {
   private prefetchTimer: number | null = null;
   private lastSelectionKey = '';
   private pointerDownPos: { x: number; y: number } | null = null;
+  private lastPointerType = 'mouse';
+  private lastScrollTop = 0;
 
   constructor(container: HTMLElement, init: ReaderInitOptions, callbacks: ReaderCallbacks) {
     this.container = container;
@@ -341,7 +346,10 @@ export class LectoReaderEngine {
     if (!resolved) return;
     if (normalizeRelHref(resolved) === this.activeSpineHref) {
       if (hash) this.scrollToFragment(hash);
-      else this.scrollerEl.scrollTop = 0;
+      else {
+        this.scrollerEl.scrollTop = 0;
+        this.syncScrollTracking();
+      }
       this.emitRelocate();
     } else {
       await this.loadChapter(resolved, { fragment: hash || null, progression: 0 });
@@ -443,6 +451,7 @@ export class LectoReaderEngine {
     else if (position.anchor) this.scrollToAnchor(position.anchor);
     else if (position.progression && position.progression > 0) this.scrollToProgression(position.progression);
     else this.scrollerEl.scrollTop = 0;
+    this.syncScrollTracking();
 
     this.renderHighlightsForActiveChapter();
     this.callbacks.onChapterLoad?.({ spineHref: this.activeSpineHref, blockCount: chapter.blocks.length });
@@ -549,20 +558,29 @@ export class LectoReaderEngine {
     return null;
   }
 
+  private syncScrollTracking(): void {
+    this.lastScrollTop = this.scrollerEl.scrollTop;
+  }
+
   private restoreVisibleBlockSnapshot(snap: { el: HTMLElement; topOffset: number }): void {
     if (!snap.el.isConnected) return;
     const delta = snap.el.getBoundingClientRect().top - snap.topOffset;
-    if (Math.abs(delta) > 0.5) this.scrollerEl.scrollTop += delta;
+    if (Math.abs(delta) > 0.5) {
+      this.scrollerEl.scrollTop += delta;
+      this.syncScrollTracking();
+    }
   }
 
   private scrollToProgression(progression: number): void {
     const clamped = Math.max(0, Math.min(1, progression));
     const maxScroll = Math.max(0, this.scrollerEl.scrollHeight - this.scrollerEl.clientHeight);
     this.scrollerEl.scrollTop = Math.round(clamped * maxScroll);
+    this.syncScrollTracking();
   }
 
   private scrollElementToTop(target: HTMLElement): void {
     this.scrollerEl.scrollTop += target.getBoundingClientRect().top - this.scrollerEl.getBoundingClientRect().top - 72;
+    this.syncScrollTracking();
   }
 
   private scrollToFragment(id: string): void {
@@ -586,6 +604,7 @@ export class LectoReaderEngine {
     if (rect.width === 0 && rect.height === 0) return;
     const scRect = this.scrollerEl.getBoundingClientRect();
     this.scrollerEl.scrollTop += rect.top - scRect.top - scRect.height * 0.32;
+    this.syncScrollTracking();
   }
 
   private indexUnitStats(chapter: ChapterContentDto): void {
@@ -680,6 +699,7 @@ export class LectoReaderEngine {
   }
 
   private clearNativeHighlights(): void {
+    if (!hasHighlightApi()) return;
     for (const c of HIGHLIGHT_COLOR_KEYS) CSS.highlights.delete(`lecto-hl-${c}`);
     CSS.highlights.delete('lecto-hl-noted');
     CSS.highlights.delete('lecto-hl-flash');
@@ -704,7 +724,7 @@ export class LectoReaderEngine {
 
       if (range && !range.collapsed) {
         this.activeHighlightEntries.push({ id: hl.id, range });
-        if (hl.id === this.flashingHighlightId) CSS.highlights.set('lecto-hl-flash', new Highlight(range));
+        if (hl.id === this.flashingHighlightId && hasHighlightApi()) CSS.highlights.set('lecto-hl-flash', new Highlight(range));
         pushTo(byColor, hl.color, range);
         if (note) notedRanges.push(range);
       }
@@ -719,8 +739,10 @@ export class LectoReaderEngine {
       }
     }
 
-    for (const [c, ranges] of byColor) CSS.highlights.set(`lecto-hl-${c}`, new Highlight(...ranges));
-    if (notedRanges.length) CSS.highlights.set('lecto-hl-noted', new Highlight(...notedRanges));
+    if (hasHighlightApi()) {
+      for (const [c, ranges] of byColor) CSS.highlights.set(`lecto-hl-${c}`, new Highlight(...ranges));
+      if (notedRanges.length) CSS.highlights.set('lecto-hl-noted', new Highlight(...notedRanges));
+    }
 
     for (const [host, items] of notesByHost) host.appendChild(this.buildInlineNotes(items));
   }
@@ -754,7 +776,7 @@ export class LectoReaderEngine {
   }
 
   private hitTestHighlight(clientX: number, clientY: number): { id: string; rect: ViewportRect } | null {
-    const pad = 3;
+    const pad = this.lastPointerType === 'touch' ? 8 : 3;
     for (const entry of this.activeHighlightEntries) {
       for (const r of Array.from(entry.range.getClientRects())) {
         if (
@@ -792,6 +814,7 @@ export class LectoReaderEngine {
   private syncRootAttributes(): void {
     this.rootEl.setAttribute('data-mode', this.bilingualMode);
     this.rootEl.setAttribute('data-layout', this.typography.layout);
+    this.rootEl.setAttribute('data-margin', this.typography.margin);
     this.rootEl.setAttribute('data-veil', this.assists.veil ? '1' : '0');
     this.rootEl.setAttribute('data-spotlight', this.assists.spotlight ? '1' : '0');
     this.rootEl.setAttribute('data-show-notes', this.assists.showInlineNotes ? '1' : '0');
@@ -801,7 +824,14 @@ export class LectoReaderEngine {
     if (this.destroyed || this.scrollRaf !== null) return;
     this.scrollRaf = requestAnimationFrame(() => {
       this.scrollRaf = null;
-      if (!this.destroyed) this.emitRelocate();
+      if (this.destroyed) return;
+      const sc = this.scrollerEl;
+      const scrollTop = sc.scrollTop;
+      const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      const deltaY = scrollTop - this.lastScrollTop;
+      this.lastScrollTop = scrollTop;
+      this.callbacks.onScroll?.({ scrollTop, maxScroll, deltaY });
+      this.emitRelocate();
     });
   };
 
@@ -849,6 +879,7 @@ export class LectoReaderEngine {
 
   private handlePointerDown = (e: PointerEvent): void => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
+    this.lastPointerType = e.pointerType || 'mouse';
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
@@ -925,14 +956,19 @@ export class LectoReaderEngine {
       return;
     }
 
-    // 6. Tap-to-unveil translation pair on touch devices when Mist Veil is active
-    if (this.assists.veil && this.bilingualMode === 'dual') {
-      const pair = target.closest<HTMLElement>('.lecto-pair');
-      pair?.setAttribute('data-unveiled', pair.getAttribute('data-unveiled') === '1' ? '0' : '1');
+    // 6. Tap-to-unveil translation when Mist Veil is active (only when tapping the translation itself
+    //    so tapping original text / canvas remains available to toggle mobile chrome)
+    let toggledVeil = false;
+    if (this.assists.veil && this.bilingualMode === 'dual' && target.closest('.lecto-tr[data-has-text="1"]')) {
+      const pair = target.closest<HTMLElement>('.lecto-pair, .lecto-child-pair');
+      if (pair) {
+        pair.setAttribute('data-unveiled', pair.getAttribute('data-unveiled') === '1' ? '0' : '1');
+        toggledVeil = true;
+      }
     }
 
-    // 7. Plain canvas tap -> dismiss active overlays
-    this.callbacks.onTapZone?.();
+    // 7. Plain canvas tap -> dismiss active overlays / toggle mobile chrome
+    this.callbacks.onTapZone?.({ toggledVeil });
   };
 
   private bindEvents(): void {

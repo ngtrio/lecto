@@ -65,12 +65,12 @@ export function AiConfigForm({ initial }: { initial?: AiConfigDto }) {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div className="sm:col-span-2">
           <label className="lecto-label">OpenAI-Compatible Base URL</label>
-          <input required value={form.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} placeholder="https://api.openai.com/v1 或 http://localhost:11434/v1" className="lecto-input font-mono text-[12.5px]" />
+          <input required autoCapitalize="none" autoCorrect="off" spellCheck={false} value={form.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} placeholder="https://api.openai.com/v1 或 http://localhost:11434/v1" className="lecto-input font-mono sm:text-[12.5px]" />
           <p className="mt-1 text-[11px] text-[var(--ink-muted)]">兼容 OpenAI / DeepSeek / Qwen / Gemini / OpenRouter / 本地 Ollama（自动追加 /chat/completions）</p>
         </div>
 
         <div className="sm:col-span-2">
-          <div className="mb-1 flex items-center justify-between">
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
             <label className="text-[12px] font-medium text-[var(--ink-secondary)]">API Key（AES-256-GCM 加密存储）</label>
             {initial?.has_api_key && (
               <button
@@ -87,18 +87,18 @@ export function AiConfigForm({ initial }: { initial?: AiConfigDto }) {
             value={form.apiKey}
             onChange={(e) => set({ apiKey: e.target.value, clearApiKey: false })}
             placeholder={initial?.has_api_key ? `已配置 (${initial.api_key_masked}) — 留空则保持不变` : 'sk-...（本地 Ollama 可留空）'}
-            className="lecto-input font-mono text-[12.5px]"
+            className="lecto-input font-mono sm:text-[12.5px]"
           />
         </div>
 
         <div>
           <label className="lecto-label">整章/双语翻译模型</label>
-          <input required value={form.translateModel} onChange={(e) => set({ translateModel: e.target.value })} placeholder="deepseek-chat / gpt-4o-mini / gemini-2.5-flash" className="lecto-input font-mono text-[12.5px]" />
+          <input required autoCapitalize="none" autoCorrect="off" spellCheck={false} value={form.translateModel} onChange={(e) => set({ translateModel: e.target.value })} placeholder="deepseek-chat / gpt-4o-mini / gemini-2.5-flash" className="lecto-input font-mono sm:text-[12.5px]" />
         </div>
 
         <div>
           <label className="lecto-label">划词释义模型（可选，留空复用翻译模型）</label>
-          <input value={form.lookupModel} onChange={(e) => set({ lookupModel: e.target.value })} placeholder="例如 gpt-4o-mini / qwen-turbo" className="lecto-input font-mono text-[12.5px]" />
+          <input autoCapitalize="none" autoCorrect="off" spellCheck={false} value={form.lookupModel} onChange={(e) => set({ lookupModel: e.target.value })} placeholder="例如 gpt-4o-mini / qwen-turbo" className="lecto-input font-mono sm:text-[12.5px]" />
         </div>
 
         <div>
@@ -110,13 +110,13 @@ export function AiConfigForm({ initial }: { initial?: AiConfigDto }) {
 
         <div className="sm:col-span-2">
           <label className="lecto-label">全局翻译风格 Prompt（可选）</label>
-          <textarea rows={3} value={form.systemPrompt} onChange={(e) => set({ systemPrompt: e.target.value })} placeholder="例如：文风克制雅致，保留技术专有名词，对话自然流畅…" className="lecto-input text-[12.5px]" />
+          <textarea rows={3} value={form.systemPrompt} onChange={(e) => set({ systemPrompt: e.target.value })} placeholder="例如：文风克制雅致，保留技术专有名词，对话自然流畅…" className="lecto-input sm:text-[12.5px]" />
         </div>
       </div>
 
       {testResult && (
         <div className={`rounded-xl border px-3.5 py-2.5 text-[12.5px] ${testResult.ok ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]' : 'border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)]'}`}>
-          <div className="flex items-center justify-between font-medium">
+          <div className="flex flex-wrap items-center justify-between gap-1 font-medium">
             <span>{testResult.ok ? '连接成功' : '连接失败'} · {testResult.model}</span>
             <span className="font-mono text-[11px]">{testResult.latency_ms} ms</span>
           </div>
@@ -125,19 +125,19 @@ export function AiConfigForm({ initial }: { initial?: AiConfigDto }) {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <button
           type="button"
           disabled={testMut.isPending || !baseUrl || !translateModel}
           onClick={() => testMut.mutate()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 sm:w-auto sm:py-2"
         >
           {testMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />} 测试连接
         </button>
         <button
           type="submit"
           disabled={saveMut.isPending}
-          className="lecto-btn-ink inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50"
+          className="lecto-btn-ink inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-4 py-2.5 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50 sm:w-auto sm:py-2"
         >
           {saveMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />} 保存全局配置
         </button>

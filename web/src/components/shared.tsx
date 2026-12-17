@@ -25,6 +25,13 @@ export { COLOR_KEYS };
 
 export const STATUS_LABELS: Record<string, string> = { all: '全部书籍', reading: '在读', unread: '想读', finished: '已读' };
 export const MODE_LABELS: Record<string, string> = { original: '纯原文', dual: '逐段双语', translated: '纯译文' };
+export const APP_THEME_COLORS = { light: '#FAF8F4', dark: '#161513' } as const;
+
+export function setDocumentThemeColor(color: string) {
+  document.querySelectorAll('meta[name="theme-color"]').forEach((el) => {
+    el.setAttribute('content', color);
+  });
+}
 
 export function useEscapeKey(active: boolean, onEscape: () => void) {
   useEffect(() => {
@@ -108,25 +115,25 @@ export function Modal({
   useEscapeKey(open, onClose);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs" onClick={onClose}>
+    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/45 p-0 backdrop-blur-xs sm:items-center sm:p-4" onClick={onClose}>
       <div
         role="dialog"
         aria-label={title}
-        className={`flex max-h-[88vh] w-full ${maxWidth} flex-col overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl`}
+        className={`flex max-h-[88dvh] w-full ${maxWidth} flex-col overflow-hidden rounded-t-2xl border border-b-0 border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl sm:rounded-2xl sm:border-b`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3 sm:px-5 sm:py-3.5">
+          <div className="flex min-w-0 items-center gap-2">
             {icon}
-            <strong className="text-[15px] text-[var(--ink-primary)]">{title}</strong>
+            <strong className="truncate text-[15px] text-[var(--ink-primary)]">{title}</strong>
           </div>
-          <button type="button" onClick={onClose} className="rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]" title="关闭 (Esc)">
+          <button type="button" onClick={onClose} aria-label="关闭弹窗" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]" title="关闭 (Esc)">
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className={`flex-1 overflow-y-auto px-4 py-4 sm:px-5 ${footer ? '' : 'pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-4'}`}>{children}</div>
         {footer && (
-          <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-5 py-3">
+          <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 pb-[calc(env(safe-area-inset-bottom)+12px)] pt-3 sm:px-5 sm:py-3">
             {footer}
           </div>
         )}
@@ -218,7 +225,7 @@ export function TocTree({
             <button
               type="button"
               onClick={() => item.href && onSelect(item.href)}
-              className="flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2 text-left text-[12.5px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
+              className="flex w-full items-center justify-between gap-2 rounded-md py-2.5 pr-2 text-left text-[13px] text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] sm:py-1.5 sm:text-[12.5px]"
               style={{ paddingLeft: `${depth * 14 + 8}px` }}
             >
               <span className="truncate">{item.title}</span>
@@ -316,7 +323,7 @@ export function HighlightsList({
         <button
           type="button"
           onClick={() => onJump(h)}
-          className={`block w-full text-left leading-relaxed text-[var(--ink-primary)] transition hover:text-[var(--accent)] ${
+          className={`block w-full break-words text-left leading-relaxed text-[var(--ink-primary)] transition hover:text-[var(--accent)] ${
             isReader ? 'font-r-orig text-[13.5px] italic' : 'font-editorial'
           }`}
         >
@@ -325,13 +332,13 @@ export function HighlightsList({
 
         {isEd ? (
           <div className="mt-2.5 space-y-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2 sm:gap-1.5">
               {COLOR_KEYS.map((c) => (
                 <button
                   key={c}
                   type="button"
                   onClick={() => setEditColor(c)}
-                  className={`h-4 w-4 rounded-full ${editColor === c ? 'ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-70'}`}
+                  className={`h-6 w-6 rounded-full sm:h-4 sm:w-4 ${editColor === c ? 'ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-70'}`}
                   style={{ background: HIGHLIGHT_COLORS[c].bar }}
                 />
               ))}
@@ -343,8 +350,8 @@ export function HighlightsList({
               placeholder="写下你的批注…"
               className={
                 isReader
-                  ? 'w-full resize-y border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 text-[12.5px] outline-none focus:border-[var(--accent)]'
-                  : 'lecto-input text-[12px]'
+                  ? 'w-full resize-y border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 text-base outline-none focus:border-[var(--accent)] sm:text-[12.5px]'
+                  : 'lecto-input sm:text-[12px]'
               }
             />
             <div className={`flex justify-end gap-2 text-[11px] ${isReader ? 'font-r-mono' : ''}`}>
@@ -382,18 +389,20 @@ export function HighlightsList({
                 <button
                   type="button"
                   onClick={() => { setEditingId(h.id); setEditNote(h.note); setEditColor(h.color); }}
-                  className="rounded p-1 hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  className="rounded p-2 hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] sm:p-1"
                   title="编辑批注"
+                  aria-label="编辑批注"
                 >
-                  <Pencil className="h-3 w-3" />
+                  <Pencil className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                 </button>
                 <button
                   type="button"
                   onClick={() => onDelete(h.id)}
-                  className="rounded p-1 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                  className="rounded p-2 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] sm:p-1"
                   title="删除划线"
+                  aria-label="删除划线"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                 </button>
               </div>
             </div>
@@ -413,8 +422,8 @@ export function HighlightsList({
           placeholder="搜索划线或批注…"
           className={
             isReader
-              ? 'w-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] py-1.5 pr-3 pl-8 text-[12.5px] outline-none focus:border-[var(--accent)]'
-              : 'lecto-input py-1.5 pl-8 text-[12.5px]'
+              ? 'w-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] py-2 pr-3 pl-8 text-base outline-none focus:border-[var(--accent)] sm:py-1.5 sm:text-[12.5px]'
+              : 'lecto-input py-1.5 pl-8 sm:text-[12.5px]'
           }
         />
       </div>
@@ -443,7 +452,7 @@ export function HighlightsList({
               key={c}
               type="button"
               onClick={() => setColorFilter(colorFilter === c ? 'all' : c)}
-              className={`${isReader ? 'h-4 w-4' : 'h-5 w-5'} rounded-full transition ${
+              className={`${isReader ? 'h-6 w-6 sm:h-4 sm:w-4' : 'h-6 w-6 sm:h-5 sm:w-5'} rounded-full transition ${
                 colorFilter === c ? 'scale-110 ring-2 ring-[var(--ink-primary)] ring-offset-1' : 'opacity-80 hover:opacity-100'
               }`}
               style={{ background: HIGHLIGHT_COLORS[c].bar }}

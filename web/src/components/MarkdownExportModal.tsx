@@ -50,10 +50,10 @@ export function MarkdownExportModal({
       maxWidth="max-w-[600px]"
       footer={
         <>
-          <button type="button" disabled={!markdown} onClick={handleCopy} className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50">
+          <button type="button" disabled={!markdown} onClick={handleCopy} className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50 sm:flex-none sm:py-1.5">
             <Copy className="h-3.5 w-3.5" /> 复制 Markdown
           </button>
-          <button type="button" disabled={!markdown} onClick={handleDownload} className="lecto-btn-ink inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-medium hover:opacity-90 disabled:opacity-50">
+          <button type="button" disabled={!markdown} onClick={handleDownload} className="lecto-btn-ink inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-3.5 py-2 text-[12.5px] font-medium hover:opacity-90 disabled:opacity-50 sm:flex-none sm:py-1.5">
             <Download className="h-3.5 w-3.5" /> 下载 .md 文件
           </button>
         </>
@@ -67,7 +67,7 @@ export function MarkdownExportModal({
       ) : error ? (
         <div className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-4 py-3 text-[13px] text-[var(--danger)]">{(error as Error).message}</div>
       ) : (
-        <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)]">
+        <pre className="max-h-[48dvh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] sm:max-h-[420px]">
           {markdown}
         </pre>
       )}

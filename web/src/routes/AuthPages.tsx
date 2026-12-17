@@ -6,8 +6,8 @@ import { api, type UserDto } from '@/lib/api/client';
 
 function AuthCardShell({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
   return (
-    <div className="flex min-h-full items-center justify-center bg-[var(--bg-canvas)] p-6">
-      <div className="w-full max-w-[400px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-7 shadow-md">
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-[var(--bg-canvas)] px-4 pb-[calc(env(safe-area-inset-bottom)+24px)] pt-[calc(env(safe-area-inset-top)+24px)] sm:p-6">
+      <div className="mx-auto my-auto w-full max-w-[400px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 shadow-md sm:p-7">
         <div className="mb-5 flex items-center gap-2.5">
           <BrandMark size="md" />
           <div>
@@ -58,17 +58,17 @@ function CredentialsForm({
     <form onSubmit={(e) => { e.preventDefault(); mut.mutate(); }} className="space-y-3.5">
       <div>
         <label className="lecto-label">用户名</label>
-        <input required autoFocus={!initialUsername} value={username} onChange={(e) => setUsername(e.target.value)} className="lecto-input" />
+        <input required autoFocus={!initialUsername} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} className="lecto-input" />
       </div>
       {register && (
         <div>
           <label className="lecto-label">显示名称</label>
-          <input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="lecto-input" />
+          <input required autoComplete="name" value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="lecto-input" />
         </div>
       )}
       <div>
         <label className="lecto-label">{register ? '密码（至少 6 位）' : '密码'}</label>
-        <input required type="password" minLength={register ? 6 : undefined} value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordPlaceholder} className="lecto-input" />
+        <input required type="password" autoComplete={register ? 'new-password' : 'current-password'} minLength={register ? 6 : undefined} value={password} onChange={(e) => setPassword(e.target.value)} placeholder={passwordPlaceholder} className="lecto-input" />
       </div>
       <button type="submit" disabled={mut.isPending} className="lecto-btn-ink mt-2 w-full rounded-md py-2.5 text-[13.5px] font-medium transition hover:opacity-90 disabled:opacity-50">
         {mut.isPending ? pendingLabel : submitLabel}
