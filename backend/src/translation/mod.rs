@@ -28,7 +28,7 @@ use crate::epub::{is_cjk, normalize_rel_href, EpubArchive, EpubError, Translatab
 use crate::error::{AppError, AppResult};
 use crate::library::{epub_blob_key, load_book, BookRow};
 use crate::llm::{
-    parse_glossary_extraction_output, resolve_global_ai_config, translate_batch_with_bisection,
+    parse_glossary_extraction_output, resolve_global_ai_config, translate_batch,
     BatchContext, GlossaryCandidate, GlossaryPromptEntry, LlmClient, LlmError, LookupLlmRequest,
     ReadonlyContextPair, ResolvedAiConfig,
 };
@@ -577,7 +577,7 @@ impl TranslationService {
             self.rt.lock().unwrap().active_batch_blocks.insert(key.clone(), batch.iter().map(|b| b.block_index).collect());
 
             let permit = self.scheduler.acquire(Priority::Background).await;
-            let res = translate_batch_with_bisection(&self.llm, cfg, &batch, glossary, &ctx).await;
+            let res = translate_batch(&self.llm, cfg, &batch, glossary, &ctx).await;
             drop(permit);
 
             let outcome = match res {
@@ -1412,7 +1412,7 @@ pub async fn retry_chapter_block(
     let ctx = build_batch_context(&source_blocks, &translated_by_idx, target.block_index, target.block_index, &book.title, &book.description, &chapter_title);
 
     let permit = state.translation.scheduler.acquire(Priority::Interactive).await;
-    let outcome = translate_batch_with_bisection(&state.translation.llm, &cfg, std::slice::from_ref(target), &glossary, &ctx)
+    let outcome = translate_batch(&state.translation.llm, &cfg, std::slice::from_ref(target), &glossary, &ctx)
         .await
         .map_err(|e| AppError::BadRequest(format!("重试翻译失败: {e}")))?;
     drop(permit);

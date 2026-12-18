@@ -348,7 +348,7 @@ async fn m3_ai_config_aes_gcm_encryption_permissions_and_unified_reader_prefs() 
 }
 
 #[tokio::test]
-async fn m3_glossary_extraction_bisection_and_streaming_lookup() {
+async fn m3_glossary_extraction_partial_save_and_streaming_lookup() {
     let h = boot_harness(MockBehavior {
         wrap_with_think_and_fences: true,
         truncate_multi_block_batches: true,
@@ -382,9 +382,26 @@ async fn m3_glossary_extraction_bisection_and_streaming_lookup() {
         "索利斯盆地"
     );
 
+    // 1. Rate limit pauses immediately after 1 call (no automatic HTTP retry).
+    assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
+    let paused = h.wait_for_job(&book_id, &["paused"]).await;
+    assert!(paused["pause_reason"].as_str().unwrap_or("").contains("429"));
+    assert_eq!(h.mock_llm.translate_call_count(), 1);
+
+    // 2. Truncated + degenerated batch persists valid parsed blocks and marks the rest failed without retrying.
+    assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
+    let partial = h.wait_for_job(&book_id, &["completed_with_errors"]).await;
+    assert_eq!(partial["failed_blocks_count"], 3);
+    assert_eq!(h.mock_llm.translate_call_count(), 2);
+    let saved_partial = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/translations?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
+    assert_eq!(saved_partial["blocks"].as_array().unwrap().len(), 1);
+
+    // 3. Re-running translates only the 3 remaining missing blocks once truncation clears.
+    h.mock_llm.set_behavior(MockBehavior { wrap_with_think_and_fences: true, ..Default::default() });
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
     let done = h.wait_for_job(&book_id, &["completed"]).await;
     assert_eq!(done["failed_blocks_count"], 0);
+    assert_eq!(h.mock_llm.translate_call_count(), 3);
 
     // Contract 1: GET /chapters/translations returns just {"blocks": [...]} directly from SQLite
     let calls_before = h.mock_llm.translate_call_count();
@@ -435,16 +452,18 @@ async fn m4_background_jobs_same_lang_guard_quota_circuit_break_checkpoint_resum
     assert!(paused["pause_reason"].as_str().unwrap_or("").contains("熔断"));
     assert_eq!(h.mock_llm.translate_call_count(), 1);
 
-    // 2. Fix quota, trigger content_filter on 1 block -> completed_with_errors
+    // 2. Fix quota, trigger content_filter on ch02's batch -> completed_with_errors (no bisection; all 3 ch02 blocks fail)
     h.mock_llm.set_behavior(MockBehavior { content_filter_keyword: Some("SENSITIVE_BLOCK".into()), ..Default::default() });
+    let calls_before_partial = h.mock_llm.translate_call_count();
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id}))).await.status(), StatusCode::OK);
     let partial = h.wait_for_job(&en_book_id, &["completed_with_errors"]).await;
-    assert_eq!((&partial["completed_chapters"], &partial["failed_blocks_count"]), (&json!(3), &json!(1)));
+    assert_eq!((&partial["completed_chapters"], &partial["failed_blocks_count"]), (&json!(3), &json!(3)));
+    assert_eq!(h.mock_llm.translate_call_count() - calls_before_partial, 3);
 
     let detail = read_json(h.req(Method::GET, &format!("/api/v1/books/{en_book_id}"), &h.member_cookie, None).await).await;
     assert_eq!(detail["active_translation_job"]["status"], "completed_with_errors");
 
-    // 3. Clear content_filter & restart -> translates ONLY the 1 failed block
+    // 3. Clear content_filter & restart -> translates ONLY ch02's 3 failed blocks in 1 batch call
     h.mock_llm.set_behavior(MockBehavior::default());
     let calls_before = h.mock_llm.translate_call_count();
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id}))).await.status(), StatusCode::OK);
