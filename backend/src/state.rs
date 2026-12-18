@@ -25,7 +25,7 @@ impl AppState {
     /// Builds the shared state and starts the background translation worker.
     pub fn new(db: DbPool, config: AppConfig) -> Self {
         let storage = Arc::new(LocalFsStore::new(&config.data_dir));
-        let llm = LlmClient::new(config.llm_retry_base_delay);
+        let llm = LlmClient::new();
         let translation = TranslationService::start(db.clone(), Arc::clone(&storage), llm, config.secret_key, LLM_CONCURRENCY);
         let invites = Arc::new(Mutex::new(HashMap::new()));
         Self { db, storage, config, translation, invites }

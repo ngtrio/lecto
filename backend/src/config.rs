@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -11,8 +10,6 @@ pub struct AppConfig {
     pub secret_key: [u8; 32],
     pub port: u16,
     pub cookie_secure: bool,
-    /// Base back-off between retries of transient LLM failures.
-    pub llm_retry_base_delay: Duration,
 }
 
 impl AppConfig {
@@ -39,7 +36,6 @@ impl AppConfig {
             secret_key,
             port,
             cookie_secure,
-            llm_retry_base_delay: Duration::from_millis(400),
         })
     }
 
@@ -50,7 +46,6 @@ impl AppConfig {
             secret_key: [42u8; 32],
             port: 0,
             cookie_secure: false,
-            llm_retry_base_delay: Duration::from_millis(5),
         }
     }
 }

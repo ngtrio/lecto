@@ -1,5 +1,5 @@
 //! OpenAI-Compatible LLM client, AES-256-GCM API key crypto, XML `<t id="N">` batch protocol,
-//! `<think>` sanitizer, runaway detection, bisection retry, 429/quota classification, and Global AI Settings API.
+//! `<think>` sanitizer, runaway detection, single-shot batch translation, raw error passthrough, and Global AI Settings API.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -25,9 +25,6 @@ use crate::state::AppState;
 
 const ENC_PREFIX: &str = "v1:";
 const DEFAULT_TARGET_LANG: &str = "zh-CN";
-const MAX_RETRY_AFTER_SECS: u64 = 120;
-const MAX_SINGLE_RETRIES: usize = 2;
-const MAX_TRANSIENT_RETRIES: usize = 3;
 
 // ============================================================================
 // AES-256-GCM API Key Encryption & Masking
@@ -122,63 +119,21 @@ pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> App
 }
 
 // ============================================================================
-// Structured Error Taxonomy & HTTP 429 / Quota Classification
+// LLM Error Passthrough
 // ============================================================================
 
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum LlmError {
-    #[error("API 余额或配额不足: {message}")]
-    InsufficientQuota { message: String },
-    #[error("API 鉴权失败或模型不可用 (HTTP {status}): {message}")]
-    AuthOrModelError { status: u16, message: String },
-    #[error("触发上游限流 (429): {message}")]
-    RateLimited { retry_after_secs: Option<u64>, message: String },
-    #[error("上游服务暂时异常 (HTTP {status}): {message}")]
-    Transient { status: u16, message: String },
-    #[error("网络请求失败: {0}")]
-    Network(String),
-    #[error("内容触发上游安全过滤")]
-    ContentFiltered,
-    #[error("模型响应异常: {0}")]
-    InvalidResponse(String),
-}
+#[error("{0}")]
+pub struct LlmError(pub String);
 
 impl LlmError {
-    pub fn is_fatal_circuit_break(&self) -> bool {
-        matches!(self, Self::InsufficientQuota { .. } | Self::AuthOrModelError { .. })
-    }
-
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Transient { .. } | Self::Network(_))
-    }
-
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::InsufficientQuota { .. } => "INSUFFICIENT_QUOTA",
-            Self::AuthOrModelError { .. } => "AUTH_OR_MODEL_ERROR",
-            Self::RateLimited { .. } => "RATE_LIMITED",
-            Self::Transient { .. } => "UPSTREAM_TRANSIENT",
-            Self::Network(_) => "NETWORK_ERROR",
-            Self::ContentFiltered => "CONTENT_FILTERED",
-            Self::InvalidResponse(_) => "INVALID_RESPONSE",
-        }
+        "LLM_ERROR"
     }
-}
-
-pub fn parse_retry_after_header(value: Option<&str>) -> Option<u64> {
-    let raw = value?.trim();
-    raw.parse::<u64>()
-        .ok()
-        .or_else(|| raw.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.ceil() as u64))
-        .map(|s| s.clamp(1, MAX_RETRY_AFTER_SECS))
 }
 
 #[derive(Deserialize, Default)]
 struct OpenAiErrDetail {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -190,36 +145,11 @@ struct OpenAiErrEnvelope {
     flat: OpenAiErrDetail,
 }
 
-pub fn classify_http_error(status: u16, body: &str, retry_after_header: Option<&str>) -> LlmError {
+fn format_http_error(status: u16, body: &str) -> LlmError {
     let detail = serde_json::from_str::<OpenAiErrEnvelope>(body).map(|e| e.error.unwrap_or(e.flat)).unwrap_or_default();
-    let (code, kind, msg) = (detail.code.unwrap_or_default(), detail.kind.unwrap_or_default(), detail.message.unwrap_or_default());
-    let combined = format!("{code} {kind} {msg}").to_ascii_lowercase();
-    let summary = if msg.trim().is_empty() { body.chars().take(240).collect() } else { msg };
-
-    if status == 402 {
-        return LlmError::InsufficientQuota { message: summary };
-    }
-    if status == 429 {
-        const QUOTA_MARKERS: &[&str] = &[
-            "insufficient_quota", "credit_balance", "insufficient balance",
-            "billing_hard_limit", "quota_exceeded", "exceeded your current quota", "out of credits",
-        ];
-        return if QUOTA_MARKERS.iter().any(|m| combined.contains(m)) {
-            LlmError::InsufficientQuota { message: summary }
-        } else {
-            LlmError::RateLimited { retry_after_secs: parse_retry_after_header(retry_after_header), message: summary }
-        };
-    }
-    if matches!(status, 401 | 403 | 404) {
-        return LlmError::AuthOrModelError { status, message: summary };
-    }
-    if status == 408 || status >= 500 {
-        return LlmError::Transient { status, message: summary };
-    }
-    if combined.contains("content_filter") || combined.contains("safety") {
-        return LlmError::ContentFiltered;
-    }
-    LlmError::InvalidResponse(format!("HTTP {status}: {summary}"))
+    let msg = detail.message.unwrap_or_default();
+    let summary: String = if msg.trim().is_empty() { body.chars().take(240).collect() } else { msg };
+    LlmError(format!("HTTP {status}: {summary}"))
 }
 
 // ============================================================================
@@ -539,17 +469,22 @@ fn build_translation_messages(
 
 pub struct LlmClient {
     http: reqwest::Client,
-    retry_base_delay: Duration,
+}
+
+impl Default for LlmClient {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LlmClient {
-    pub fn new(retry_base_delay: Duration) -> Self {
+    pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(180))
             .build()
             .expect("build reqwest rustls client");
-        Self { http, retry_base_delay }
+        Self { http }
     }
 
     fn completions_url(base_url: &str) -> String {
@@ -562,20 +497,19 @@ impl LlmClient {
         if !api_key.trim().is_empty() {
             req = req.bearer_auth(api_key.trim());
         }
-        let resp = req.send().await.map_err(|e| LlmError::Network(e.to_string()))?;
+        let resp = req.send().await.map_err(|e| LlmError(format!("网络请求失败: {e}")))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
             let text = resp.text().await.unwrap_or_default();
-            return Err(classify_http_error(status, &text, retry_after.as_deref()));
+            return Err(format_http_error(status, &text));
         }
         Ok(resp)
     }
 
     async fn post_completion(&self, base_url: &str, api_key: &str, body: &serde_json::Value) -> Result<(String, String, u32, u32), LlmError> {
-        let text = self.send_chat(base_url, api_key, body).await?.text().await.map_err(|e| LlmError::Network(e.to_string()))?;
-        let parsed: ChatCompletionResp = serde_json::from_str(&text).map_err(|e| LlmError::InvalidResponse(format!("解析 JSON 失败: {e}")))?;
-        let choice = parsed.choices.into_iter().next().ok_or_else(|| LlmError::InvalidResponse("响应缺少 choices[0]".into()))?;
+        let text = self.send_chat(base_url, api_key, body).await?.text().await.map_err(|e| LlmError(format!("网络请求失败: {e}")))?;
+        let parsed: ChatCompletionResp = serde_json::from_str(&text).map_err(|e| LlmError(format!("解析 JSON 失败: {e}")))?;
+        let choice = parsed.choices.into_iter().next().ok_or_else(|| LlmError("响应缺少 choices[0]".into()))?;
         Ok((
             choice.message.content.unwrap_or_default(),
             choice.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -593,22 +527,7 @@ impl LlmClient {
     ) -> Result<(String, String, u32, u32), LlmError> {
         let messages = build_translation_messages(blocks, &cfg.target_lang, glossary, ctx, cfg.system_prompt.as_deref());
         let payload = serde_json::json!({ "model": cfg.translate_model, "messages": messages });
-
-        let mut attempt = 0usize;
-        loop {
-            match self.post_completion(&cfg.base_url, &cfg.api_key, &payload).await {
-                Ok(res) => return Ok(res),
-                Err(e) if e.is_retryable() && attempt < MAX_TRANSIENT_RETRIES => {
-                    attempt += 1;
-                    let delay = match &e {
-                        LlmError::RateLimited { retry_after_secs: Some(secs), .. } => Duration::from_secs(*secs),
-                        _ => self.retry_base_delay.saturating_mul(1u32 << attempt.min(5)),
-                    };
-                    tokio::time::sleep(delay).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.post_completion(&cfg.base_url, &cfg.api_key, &payload).await
     }
 
     pub async fn extract_glossary(
@@ -684,7 +603,7 @@ impl LlmClient {
             while let Some(chunk) = byte_stream.next().await {
                 let bytes = match chunk {
                     Ok(b) => b,
-                    Err(e) => { yield Err(LlmError::Network(e.to_string())); return; }
+                    Err(e) => { yield Err(LlmError(format!("网络请求失败: {e}"))); return; }
                 };
                 line_buf.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(nl) = line_buf.find('\n') {
@@ -713,7 +632,7 @@ impl LlmClient {
 }
 
 // ============================================================================
-// Bisection Retry Runner
+// Single-Shot Batch Translation
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -723,83 +642,54 @@ pub struct FailedBlock {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct BisectedBatchOutcome {
+pub struct BatchOutcome {
     pub translated: HashMap<i32, String>,
     pub failed: Vec<FailedBlock>,
     pub input_tokens: u32,
     pub output_tokens: u32,
 }
 
-fn run_bisect_slice<'a>(
-    client: &'a LlmClient,
-    cfg: &'a ResolvedAiConfig,
-    blocks: &'a [TranslatableBlock],
-    book_glossary: &'a [GlossaryPromptEntry],
-    ctx: &'a BatchContext,
-    single_attempt: usize,
-    outcome: &'a mut BisectedBatchOutcome,
-) -> Pin<Box<dyn std::future::Future<Output = Result<(), LlmError>> + Send + 'a>> {
-    Box::pin(async move {
-        if blocks.is_empty() { return Ok(()); }
-        let matched = filter_matching_glossary(blocks, book_glossary);
-        let (raw, finish_reason, inp, out) = match client.call_translation_batch(cfg, blocks, &matched, ctx).await {
-            Ok(r) => r,
-            Err(LlmError::ContentFiltered) => (String::new(), "content_filter".into(), 0, 0),
-            Err(e) => return Err(e),
-        };
-        outcome.input_tokens = outcome.input_tokens.saturating_add(inp);
-        outcome.output_tokens = outcome.output_tokens.saturating_add(out);
-
-        let expected_ids: HashSet<i32> = blocks.iter().map(|b| b.block_index).collect();
-        let parsed = parse_xml_translation_tags(&raw, &expected_ids);
-        let (mut saw_degen, mut missing) = (false, Vec::new());
-
-        for block in blocks {
-            let Some(tr_text) = parsed.get(&block.block_index) else {
-                missing.push(block.clone());
-                continue;
-            };
-            if detect_degeneration(&block.text, tr_text) {
-                saw_degen = true;
-                missing.push(block.clone());
-            } else {
-                outcome.translated.insert(block.block_index, tr_text.clone());
-            }
-        }
-
-        if missing.is_empty() { return Ok(()); }
-        if missing.len() == 1 {
-            if !(blocks.len() == 1 && finish_reason == "content_filter") && single_attempt < MAX_SINGLE_RETRIES {
-                return run_bisect_slice(client, cfg, &missing, book_glossary, ctx, single_attempt + 1, outcome).await;
-            }
-            let reason = if saw_degen {
-                "译文退化复读，重试后仍未恢复"
-            } else if finish_reason == "content_filter" {
-                "内容触发上游安全过滤 (content_filter)"
-            } else if finish_reason == "length" {
-                "单段输出超长截断 (length)"
-            } else {
-                "模型未能按 <t id> 格式输出有效译文"
-            };
-            outcome.failed.push(FailedBlock { block_index: missing[0].block_index, reason: reason.into() });
-            return Ok(());
-        }
-
-        let mid = missing.len() / 2;
-        run_bisect_slice(client, cfg, &missing[..mid], book_glossary, ctx, 0, outcome).await?;
-        run_bisect_slice(client, cfg, &missing[mid..], book_glossary, ctx, 0, outcome).await
-    })
-}
-
-pub async fn translate_batch_with_bisection(
+/// Translate a batch in a single LLM request with no automatic retry or bisection.
+/// Valid parsed blocks are returned in `translated` so callers can persist partial progress;
+/// missing, degenerated, or content-filtered blocks are reported in `failed`.
+pub async fn translate_batch(
     client: &LlmClient,
     cfg: &ResolvedAiConfig,
     blocks: &[TranslatableBlock],
     book_glossary: &[GlossaryPromptEntry],
     ctx: &BatchContext,
-) -> Result<BisectedBatchOutcome, LlmError> {
-    let mut outcome = BisectedBatchOutcome::default();
-    run_bisect_slice(client, cfg, blocks, book_glossary, ctx, 0, &mut outcome).await?;
+) -> Result<BatchOutcome, LlmError> {
+    let mut outcome = BatchOutcome::default();
+    if blocks.is_empty() {
+        return Ok(outcome);
+    }
+    let matched = filter_matching_glossary(blocks, book_glossary);
+    let (raw, finish_reason, inp, out) = client.call_translation_batch(cfg, blocks, &matched, ctx).await?;
+    outcome.input_tokens = inp;
+    outcome.output_tokens = out;
+
+    let expected_ids: HashSet<i32> = blocks.iter().map(|b| b.block_index).collect();
+    let parsed = parse_xml_translation_tags(&raw, &expected_ids);
+
+    for block in blocks {
+        match parsed.get(&block.block_index) {
+            Some(tr_text) if !detect_degeneration(&block.text, tr_text) => {
+                outcome.translated.insert(block.block_index, tr_text.clone());
+            }
+            tr_opt => {
+                let reason = if tr_opt.is_some() {
+                    "译文退化复读，请手动重试"
+                } else if finish_reason == "content_filter" {
+                    "内容触发上游安全过滤 (content_filter)"
+                } else if finish_reason == "length" {
+                    "模型输出超长截断 (length)"
+                } else {
+                    "模型未能按 <t id> 格式输出有效译文"
+                };
+                outcome.failed.push(FailedBlock { block_index: block.block_index, reason: reason.into() });
+            }
+        }
+    }
     Ok(outcome)
 }
 
@@ -998,14 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_degeneration_and_classifies_429_vs_quota() {
+    fn detects_degeneration_and_formats_http_errors() {
         assert!(detect_degeneration("Short sentence here.", &"重复的幻觉片段。".repeat(60)));
         assert!(detect_degeneration("Short sentence here.", ""));
         assert!(!detect_degeneration("Before dawn broke over Solis Basin, the wind carried a faint mineral scent.", "黎明前，索利斯盆地上空的风携着淡淡的矿石气息掠过石廊。"));
-        let rl = classify_http_error(429, r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#, Some("15"));
-        assert!(matches!(rl, LlmError::RateLimited { retry_after_secs: Some(15), .. }) && rl.is_retryable() && !rl.is_fatal_circuit_break());
-        let quota = classify_http_error(429, r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#, None);
-        assert!(matches!(quota, LlmError::InsufficientQuota { .. }) && quota.is_fatal_circuit_break() && !quota.is_retryable());
+        assert_eq!(
+            format_http_error(429, r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#).to_string(),
+            "HTTP 429: Too many requests"
+        );
+        assert_eq!(format_http_error(502, "Bad Gateway").to_string(), "HTTP 502: Bad Gateway");
     }
 
     #[test]
@@ -1018,43 +909,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bisection_handles_truncation_and_runaway_retry_without_optional_params() {
-        use axum::{routing::post, Router};
-        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-        let degen_once = Arc::new(AtomicBool::new(true));
+    async fn translate_batch_returns_partial_results_and_never_retries() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
         let app = Router::new().route("/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
-            let degen_once = Arc::clone(&degen_once);
+            let calls_ref = Arc::clone(&calls_ref);
             async move {
                 assert!(body.get("frequency_penalty").is_none() && body.get("temperature").is_none() && body.get("max_tokens").is_none());
-                let mut rest = body["messages"][1]["content"].as_str().unwrap_or("");
-                let mut blocks = Vec::new();
-                while let Some(i) = rest.find("<t id=\"") {
-                    rest = &rest[i + 7..];
-                    let id_end = rest.find('"').unwrap();
-                    let id: i32 = rest[..id_end].parse().unwrap();
-                    let (gt, close) = (rest.find('>').unwrap(), rest.find("</t>").unwrap());
-                    blocks.push((id, rest[gt + 1..close].to_string()));
-                    rest = &rest[close + 4..];
-                }
-                let (out_blocks, finish) = if blocks.len() > 1 { (&blocks[..blocks.len() / 2], "length") } else { (&blocks[..], "stop") };
-                let mut xml = String::from("<think>ok</think>\n```xml\n");
-                for (id, text) in out_blocks {
-                    let tr = if *id == 1 && degen_once.swap(false, Ordering::SeqCst) {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let xml = format!(
+                        "<think>ok</think>\n```xml\n<t id=\"0\">译文：米拉抵达索利斯盆地。</t>\n<t id=\"1\">{}</t>\n",
                         "退化复读片段。".repeat(80)
-                    } else {
-                        format!("译文：{}", text.replace("Solis Basin", "索利斯盆地"))
-                    };
-                    xml.push_str(&format!("<t id=\"{id}\">{tr}</t>\n"));
+                    );
+                    Json(serde_json::json!({
+                        "choices": [{"finish_reason": "length", "message": {"content": xml}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 40}
+                    })).into_response()
+                } else {
+                    (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
+                        "error": {"code": "rate_limit_exceeded", "message": "Too many requests"}
+                    }))).into_response()
                 }
-                if finish == "stop" { xml.push_str("```"); }
-                Json(serde_json::json!({ "choices": [{"finish_reason": finish, "message": {"content": xml}}], "usage": {"prompt_tokens": 50, "completion_tokens": 40} }))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
 
-        let client = LlmClient::new(Duration::from_millis(5));
+        let client = LlmClient::new();
         let cfg = ResolvedAiConfig {
             base_url: format!("http://{addr}"), api_key: String::new(),
             translate_model: "mock".into(), lookup_model: "mock".into(),
@@ -1066,9 +951,19 @@ mod tests {
             TranslatableBlock { block_index: 2, source_hash: "h2".into(), text: "The desert night grew quiet.".into() },
         ];
         let glossary = vec![GlossaryPromptEntry { source_term: "Solis Basin".into(), target_term: "索利斯盆地".into(), note: "地名".into() }];
-        let out = translate_batch_with_bisection(&client, &cfg, &blocks, &glossary, &BatchContext::default()).await.unwrap();
-        assert_eq!((out.failed.len(), out.translated.len()), (0, 3));
+        let out = translate_batch(&client, &cfg, &blocks, &glossary, &BatchContext::default()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(out.translated.len(), 1);
         assert!(out.translated[&0].contains("索利斯盆地"));
+        assert_eq!(out.failed.len(), 2);
+        assert_eq!(out.failed[0].block_index, 1);
+        assert!(out.failed[0].reason.contains("退化"));
+        assert_eq!(out.failed[1].block_index, 2);
+        assert!(out.failed[1].reason.contains("length"));
+
+        let err = translate_batch(&client, &cfg, &blocks, &glossary, &BatchContext::default()).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 429: Too many requests");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1104,7 +999,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
 
-        let client = LlmClient::new(Duration::from_millis(5));
+        let client = LlmClient::new();
         let cfg = ResolvedAiConfig {
             base_url: format!("http://{addr}"), api_key: String::new(),
             translate_model: "mock".into(), lookup_model: "mock".into(),
@@ -1114,7 +1009,7 @@ mod tests {
             TranslatableBlock { block_index: 0, source_hash: "h0".into(), text: formula.into() },
             TranslatableBlock { block_index: 1, source_hash: "h1".into(), text: cipher.into() },
         ];
-        let out = translate_batch_with_bisection(&client, &cfg, &blocks, &[], &BatchContext::default()).await.unwrap();
+        let out = translate_batch(&client, &cfg, &blocks, &[], &BatchContext::default()).await.unwrap();
         assert!(out.failed.is_empty(), "expected no failures, got: {:?}", out.failed);
         assert_eq!(out.translated.get(&0).map(String::as_str), Some(formula));
         assert_eq!(out.translated.get(&1).map(String::as_str), Some(cipher));
