@@ -29,8 +29,8 @@ use crate::error::{AppError, AppResult};
 use crate::library::{epub_blob_key, load_book, BookRow};
 use crate::llm::{
     parse_glossary_extraction_output, resolve_global_ai_config, translate_batch,
-    BatchContext, GlossaryCandidate, GlossaryPromptEntry, LlmClient, LlmError, LookupLlmRequest,
-    ReadonlyContextPair, ResolvedAiConfig,
+    BatchContext, BatchOutcome, FailedBlock, GlossaryCandidate, GlossaryPromptEntry, LlmClient,
+    LlmError, LookupLlmRequest, ReadonlyContextPair, ResolvedAiConfig,
 };
 use crate::state::AppState;
 use crate::storage::{BlobKind, LocalFsStore};
@@ -40,6 +40,7 @@ const MAX_TOKENS_PER_BATCH: usize = 1600;
 const BLOCK_MARKUP_OVERHEAD_TOKENS: usize = 8;
 const SLIDING_WINDOW_BLOCKS: usize = 5;
 const MAX_CACHED_PREFLIGHTS: usize = 32;
+const MAX_CONSECUTIVE_BATCH_ERRORS: usize = 3;
 const DEFAULT_TARGET_LANG: &str = "zh-CN";
 
 // ============================================================================
@@ -508,6 +509,7 @@ impl TranslationService {
         job.completed_chapters = 0;
         job.failed_blocks_count = 0;
         let glossary = load_book_glossary_entries(&self.db, &book.id).await?;
+        let mut consecutive_batch_errors = 0usize;
 
         for (spine_href, ch_title, blocks) in target_chapters {
             if cancel_flag.load(Ordering::SeqCst) { return Ok(()); }
@@ -531,13 +533,13 @@ impl TranslationService {
             }
 
             if let Err(llm_err) = self
-                .translate_chapter_batches(&book, &spine_href, &ch_title, &cfg, &blocks, &cached, missing, &glossary, cancel_flag, &mut job)
+                .translate_chapter_batches(&book, &spine_href, &ch_title, &cfg, &blocks, &cached, missing, &glossary, cancel_flag, &mut job, &mut consecutive_batch_errors)
                 .await
             {
-                let msg = if llm_err.is_fatal_circuit_break() {
-                    format!("熔断暂停：{llm_err}")
+                let msg = if consecutive_batch_errors >= MAX_CONSECUTIVE_BATCH_ERRORS {
+                    format!("连续 {MAX_CONSECUTIVE_BATCH_ERRORS} 批失败已自动暂停（可直接继续）：{llm_err}")
                 } else {
-                    format!("限流或上游异常自动停止（可直接继续）：{llm_err}")
+                    format!("翻译任务已自动暂停（可直接继续）：{llm_err}")
                 };
                 return self.finish_job(&job.book_id, "paused", Some(msg)).await;
             }
@@ -565,6 +567,7 @@ impl TranslationService {
         glossary: &[GlossaryPromptEntry],
         cancel_flag: &Arc<AtomicBool>,
         job: &mut JobRow,
+        consecutive_batch_errors: &mut usize,
     ) -> Result<(), LlmError> {
         let mut translated_by_idx: HashMap<i32, String> = cached.iter().map(|(&i, c)| (i, c.translated_text.clone())).collect();
         let key = (book.id.clone(), spine_href.to_string());
@@ -583,8 +586,11 @@ impl TranslationService {
             let outcome = match res {
                 Ok(o) => o,
                 Err(e) => {
-                    self.rt.lock().unwrap().active_batch_blocks.remove(&key);
-                    return Err(e);
+                    let reason = e.to_string();
+                    BatchOutcome {
+                        failed: batch.iter().map(|b| FailedBlock { block_index: b.block_index, reason: reason.clone() }).collect(),
+                        ..Default::default()
+                    }
                 }
             };
             job.failed_blocks_count += outcome.failed.len() as i32;
@@ -603,7 +609,7 @@ impl TranslationService {
                 && let Err(e) = persist_translated_blocks(&self.db, &book.id, spine_href, &cfg.target_lang, &persisted).await
             {
                 self.rt.lock().unwrap().active_batch_blocks.remove(&key);
-                return Err(LlmError::InvalidResponse(format!("数据库写入失败: {e}")));
+                return Err(LlmError(format!("数据库写入失败: {e}")));
             }
             let _ = self.save_running_progress(job).await;
 
@@ -618,6 +624,16 @@ impl TranslationService {
             }
             if let Some(st) = rt.running_jobs.get_mut(&job.book_id) {
                 st.completed_blocks = (st.completed_blocks + persisted.len() as i32).min(st.total_blocks);
+            }
+            drop(rt);
+
+            if persisted.is_empty() && !outcome.failed.is_empty() {
+                *consecutive_batch_errors += 1;
+                if *consecutive_batch_errors >= MAX_CONSECUTIVE_BATCH_ERRORS {
+                    return Err(LlmError(outcome.failed[0].reason.clone()));
+                }
+            } else {
+                *consecutive_batch_errors = 0;
             }
         }
         Ok(())

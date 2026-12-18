@@ -382,11 +382,13 @@ async fn m3_glossary_extraction_partial_save_and_streaming_lookup() {
         "索利斯盆地"
     );
 
-    // 1. Rate limit pauses immediately after 1 call (no automatic HTTP retry).
+    // 1. Single-batch 429 marks all 4 blocks failed with raw HTTP error (below 3-batch pause cap, 0 retries).
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
-    let paused = h.wait_for_job(&book_id, &["paused"]).await;
-    assert!(paused["pause_reason"].as_str().unwrap_or("").contains("429"));
+    let err_run = h.wait_for_job(&book_id, &["completed_with_errors"]).await;
+    assert_eq!(err_run["failed_blocks_count"], 4);
     assert_eq!(h.mock_llm.translate_call_count(), 1);
+    let wb_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    assert_eq!(wb_err["proof"]["paragraphs"][0]["error_reason"], "HTTP 429: mock 429");
 
     // 2. Truncated + degenerated batch persists valid parsed blocks and marks the rest failed without retrying.
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
@@ -443,40 +445,42 @@ async fn m4_background_jobs_same_lang_guard_quota_circuit_break_checkpoint_resum
         ("text/ch01.xhtml", "Chapter 1", &["The morning light reached the courtyard of the observatory.", "Mira opened the copper shutter and watched the clouds drift."]),
         ("text/ch02.xhtml", "Chapter 2", &["This paragraph contains SENSITIVE_BLOCK to simulate upstream safety filtering.", "After the storm cleared, the valley shone like hammered silver."]),
         ("text/ch03.xhtml", "Chapter 3", &["At dusk they sealed the ledger and stepped onto the pier."]),
+        ("text/ch04.xhtml", "Chapter 4", &["By midnight the harbor lantern flickered across the tide."]),
     ]);
     let en_book_id = h.upload("salt_stars.epub", &en_epub).await;
 
-    // 1. Quota exhausted -> circuit-breaks immediately with 1 call (0 retries)
+    // 1. Continuous upstream errors -> skips failed batches until 3 consecutive failures, then pauses (ch04 skipped).
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id}))).await.status(), StatusCode::OK);
     let paused = h.wait_for_job(&en_book_id, &["paused"]).await;
-    assert!(paused["pause_reason"].as_str().unwrap_or("").contains("熔断"));
-    assert_eq!(h.mock_llm.translate_call_count(), 1);
+    let reason = paused["pause_reason"].as_str().unwrap_or("");
+    assert!(reason.contains("连续 3 批失败") && reason.contains("HTTP 429: mock quota exhausted"), "unexpected pause_reason: {reason}");
+    assert_eq!(h.mock_llm.translate_call_count(), 3);
 
-    // 2. Fix quota, trigger content_filter on ch02's batch -> completed_with_errors (no bisection; all 3 ch02 blocks fail)
-    h.mock_llm.set_behavior(MockBehavior { content_filter_keyword: Some("SENSITIVE_BLOCK".into()), ..Default::default() });
+    // 2. Two consecutive failures (ch01 429 + ch02 content_filter) continue to ch03/ch04 -> completed_with_errors.
+    h.mock_llm.set_behavior(MockBehavior { rate_limit_failures_remaining: 1, content_filter_keyword: Some("SENSITIVE_BLOCK".into()), ..Default::default() });
     let calls_before_partial = h.mock_llm.translate_call_count();
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id}))).await.status(), StatusCode::OK);
     let partial = h.wait_for_job(&en_book_id, &["completed_with_errors"]).await;
-    assert_eq!((&partial["completed_chapters"], &partial["failed_blocks_count"]), (&json!(3), &json!(3)));
-    assert_eq!(h.mock_llm.translate_call_count() - calls_before_partial, 3);
+    assert_eq!((&partial["completed_chapters"], &partial["failed_blocks_count"]), (&json!(4), &json!(6)));
+    assert_eq!(h.mock_llm.translate_call_count() - calls_before_partial, 4);
 
     let detail = read_json(h.req(Method::GET, &format!("/api/v1/books/{en_book_id}"), &h.member_cookie, None).await).await;
     assert_eq!(detail["active_translation_job"]["status"], "completed_with_errors");
 
-    // 3. Clear content_filter & restart -> translates ONLY ch02's 3 failed blocks in 1 batch call
+    // 3. Clear errors & restart -> translates ONLY ch01 and ch02 (2 batch calls).
     h.mock_llm.set_behavior(MockBehavior::default());
     let calls_before = h.mock_llm.translate_call_count();
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id}))).await.status(), StatusCode::OK);
     let done = h.wait_for_job(&en_book_id, &["completed"]).await;
     assert_eq!(done["failed_blocks_count"], 0);
-    assert_eq!(h.mock_llm.translate_call_count() - calls_before, 1);
+    assert_eq!(h.mock_llm.translate_call_count() - calls_before, 2);
 
-    // 4. Add glossary term + force_retranslate -> updates ch01
+    // 4. Add glossary term + force_retranslate -> updates ch01 (all 4 chapters retranslated).
     assert_eq!(h.req(Method::POST, &format!("/api/v1/books/{en_book_id}/glossary"), &h.admin_cookie, Some(json!({"source_term":"observatory","target_term":"天文观测台"}))).await.status(), StatusCode::OK);
     let calls_before_force = h.mock_llm.translate_call_count();
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id, "force_retranslate": true}))).await.status(), StatusCode::OK);
     let _ = h.wait_for_job(&en_book_id, &["completed"]).await;
-    assert_eq!(h.mock_llm.translate_call_count() - calls_before_force, 3);
+    assert_eq!(h.mock_llm.translate_call_count() - calls_before_force, 4);
     let ch1 = read_json(h.req(Method::GET, &format!("/api/v1/books/{en_book_id}/chapters/translations?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
     assert!(ch1["blocks"][1]["translated_text"].as_str().unwrap().contains("天文观测台"));
 

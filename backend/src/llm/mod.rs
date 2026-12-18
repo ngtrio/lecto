@@ -1,5 +1,5 @@
 //! OpenAI-Compatible LLM client, AES-256-GCM API key crypto, XML `<t id="N">` batch protocol,
-//! `<think>` sanitizer, runaway detection, single-shot batch translation, 429/quota classification, and Global AI Settings API.
+//! `<think>` sanitizer, runaway detection, single-shot batch translation, raw error passthrough, and Global AI Settings API.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -119,51 +119,21 @@ pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> App
 }
 
 // ============================================================================
-// Structured Error Taxonomy & HTTP 429 / Quota Classification
+// LLM Error Passthrough
 // ============================================================================
 
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum LlmError {
-    #[error("API 余额或配额不足: {message}")]
-    InsufficientQuota { message: String },
-    #[error("API 鉴权失败或模型不可用 (HTTP {status}): {message}")]
-    AuthOrModelError { status: u16, message: String },
-    #[error("触发上游限流 (429): {message}")]
-    RateLimited { message: String },
-    #[error("上游服务暂时异常 (HTTP {status}): {message}")]
-    Transient { status: u16, message: String },
-    #[error("网络请求失败: {0}")]
-    Network(String),
-    #[error("内容触发上游安全过滤")]
-    ContentFiltered,
-    #[error("模型响应异常: {0}")]
-    InvalidResponse(String),
-}
+#[error("{0}")]
+pub struct LlmError(pub String);
 
 impl LlmError {
-    pub fn is_fatal_circuit_break(&self) -> bool {
-        matches!(self, Self::InsufficientQuota { .. } | Self::AuthOrModelError { .. })
-    }
-
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::InsufficientQuota { .. } => "INSUFFICIENT_QUOTA",
-            Self::AuthOrModelError { .. } => "AUTH_OR_MODEL_ERROR",
-            Self::RateLimited { .. } => "RATE_LIMITED",
-            Self::Transient { .. } => "UPSTREAM_TRANSIENT",
-            Self::Network(_) => "NETWORK_ERROR",
-            Self::ContentFiltered => "CONTENT_FILTERED",
-            Self::InvalidResponse(_) => "INVALID_RESPONSE",
-        }
+        "LLM_ERROR"
     }
 }
 
 #[derive(Deserialize, Default)]
 struct OpenAiErrDetail {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -175,36 +145,11 @@ struct OpenAiErrEnvelope {
     flat: OpenAiErrDetail,
 }
 
-pub fn classify_http_error(status: u16, body: &str) -> LlmError {
+fn format_http_error(status: u16, body: &str) -> LlmError {
     let detail = serde_json::from_str::<OpenAiErrEnvelope>(body).map(|e| e.error.unwrap_or(e.flat)).unwrap_or_default();
-    let (code, kind, msg) = (detail.code.unwrap_or_default(), detail.kind.unwrap_or_default(), detail.message.unwrap_or_default());
-    let combined = format!("{code} {kind} {msg}").to_ascii_lowercase();
-    let summary = if msg.trim().is_empty() { body.chars().take(240).collect() } else { msg };
-
-    if status == 402 {
-        return LlmError::InsufficientQuota { message: summary };
-    }
-    if status == 429 {
-        const QUOTA_MARKERS: &[&str] = &[
-            "insufficient_quota", "credit_balance", "insufficient balance",
-            "billing_hard_limit", "quota_exceeded", "exceeded your current quota", "out of credits",
-        ];
-        return if QUOTA_MARKERS.iter().any(|m| combined.contains(m)) {
-            LlmError::InsufficientQuota { message: summary }
-        } else {
-            LlmError::RateLimited { message: summary }
-        };
-    }
-    if matches!(status, 401 | 403 | 404) {
-        return LlmError::AuthOrModelError { status, message: summary };
-    }
-    if status == 408 || status >= 500 {
-        return LlmError::Transient { status, message: summary };
-    }
-    if combined.contains("content_filter") || combined.contains("safety") {
-        return LlmError::ContentFiltered;
-    }
-    LlmError::InvalidResponse(format!("HTTP {status}: {summary}"))
+    let msg = detail.message.unwrap_or_default();
+    let summary: String = if msg.trim().is_empty() { body.chars().take(240).collect() } else { msg };
+    LlmError(format!("HTTP {status}: {summary}"))
 }
 
 // ============================================================================
@@ -552,19 +497,19 @@ impl LlmClient {
         if !api_key.trim().is_empty() {
             req = req.bearer_auth(api_key.trim());
         }
-        let resp = req.send().await.map_err(|e| LlmError::Network(e.to_string()))?;
+        let resp = req.send().await.map_err(|e| LlmError(format!("网络请求失败: {e}")))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let text = resp.text().await.unwrap_or_default();
-            return Err(classify_http_error(status, &text));
+            return Err(format_http_error(status, &text));
         }
         Ok(resp)
     }
 
     async fn post_completion(&self, base_url: &str, api_key: &str, body: &serde_json::Value) -> Result<(String, String, u32, u32), LlmError> {
-        let text = self.send_chat(base_url, api_key, body).await?.text().await.map_err(|e| LlmError::Network(e.to_string()))?;
-        let parsed: ChatCompletionResp = serde_json::from_str(&text).map_err(|e| LlmError::InvalidResponse(format!("解析 JSON 失败: {e}")))?;
-        let choice = parsed.choices.into_iter().next().ok_or_else(|| LlmError::InvalidResponse("响应缺少 choices[0]".into()))?;
+        let text = self.send_chat(base_url, api_key, body).await?.text().await.map_err(|e| LlmError(format!("网络请求失败: {e}")))?;
+        let parsed: ChatCompletionResp = serde_json::from_str(&text).map_err(|e| LlmError(format!("解析 JSON 失败: {e}")))?;
+        let choice = parsed.choices.into_iter().next().ok_or_else(|| LlmError("响应缺少 choices[0]".into()))?;
         Ok((
             choice.message.content.unwrap_or_default(),
             choice.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -658,7 +603,7 @@ impl LlmClient {
             while let Some(chunk) = byte_stream.next().await {
                 let bytes = match chunk {
                     Ok(b) => b,
-                    Err(e) => { yield Err(LlmError::Network(e.to_string())); return; }
+                    Err(e) => { yield Err(LlmError(format!("网络请求失败: {e}"))); return; }
                 };
                 line_buf.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(nl) = line_buf.find('\n') {
@@ -719,11 +664,7 @@ pub async fn translate_batch(
         return Ok(outcome);
     }
     let matched = filter_matching_glossary(blocks, book_glossary);
-    let (raw, finish_reason, inp, out) = match client.call_translation_batch(cfg, blocks, &matched, ctx).await {
-        Ok(r) => r,
-        Err(LlmError::ContentFiltered) => (String::new(), "content_filter".into(), 0, 0),
-        Err(e) => return Err(e),
-    };
+    let (raw, finish_reason, inp, out) = client.call_translation_batch(cfg, blocks, &matched, ctx).await?;
     outcome.input_tokens = inp;
     outcome.output_tokens = out;
 
@@ -947,14 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_degeneration_and_classifies_429_vs_quota() {
+    fn detects_degeneration_and_formats_http_errors() {
         assert!(detect_degeneration("Short sentence here.", &"重复的幻觉片段。".repeat(60)));
         assert!(detect_degeneration("Short sentence here.", ""));
         assert!(!detect_degeneration("Before dawn broke over Solis Basin, the wind carried a faint mineral scent.", "黎明前，索利斯盆地上空的风携着淡淡的矿石气息掠过石廊。"));
-        let rl = classify_http_error(429, r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#);
-        assert!(matches!(rl, LlmError::RateLimited { .. }) && !rl.is_fatal_circuit_break());
-        let quota = classify_http_error(429, r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#);
-        assert!(matches!(quota, LlmError::InsufficientQuota { .. }) && quota.is_fatal_circuit_break());
+        assert_eq!(
+            format_http_error(429, r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#).to_string(),
+            "HTTP 429: Too many requests"
+        );
+        assert_eq!(format_http_error(502, "Bad Gateway").to_string(), "HTTP 502: Bad Gateway");
     }
 
     #[test]
@@ -1020,7 +962,7 @@ mod tests {
         assert!(out.failed[1].reason.contains("length"));
 
         let err = translate_batch(&client, &cfg, &blocks, &glossary, &BatchContext::default()).await.unwrap_err();
-        assert!(matches!(err, LlmError::RateLimited { .. }));
+        assert_eq!(err.to_string(), "HTTP 429: Too many requests");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
