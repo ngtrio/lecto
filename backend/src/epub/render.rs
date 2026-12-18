@@ -180,6 +180,13 @@ impl<'a, 'doc> SanitizeCtx<'a, 'doc> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ForeignNs {
+    Html,
+    Svg,
+    MathMl,
+}
+
 /// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
 /// and stamp `data-lecto-block` on exactly the blocks `extract_blocks_from_html` returns.
 pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href: &str) -> RenderedChapter {
@@ -197,7 +204,7 @@ pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href
     let mut footnotes = HashMap::new();
     for (fid, el) in footnote_elements {
         let mut buf = String::new();
-        serialize_children(el, &mut SanitizeCtx::new(book_id, &chapter_norm), &mut buf, false);
+        serialize_children(el, &mut SanitizeCtx::new(book_id, &chapter_norm), &mut buf, ForeignNs::Html);
         let cleaned = buf.trim();
         if !cleaned.is_empty() {
             footnotes.insert(fid, cleaned.to_string());
@@ -207,7 +214,7 @@ pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href
     // Pass 2: serialize chapter body with strict allowlist + `data-lecto-block`.
     let mut ctx = SanitizeCtx { footnote_ids, pending_blocks: &blocks, ..SanitizeCtx::new(book_id, &chapter_norm) };
     let mut html = String::with_capacity(html_str.len());
-    serialize_children(root, &mut ctx, &mut html, false);
+    serialize_children(root, &mut ctx, &mut html, ForeignNs::Html);
     debug_assert!(ctx.pending_blocks.is_empty(), "serializer skipped a translatable block");
 
     let texts: Vec<&str> = blocks.iter().map(|(_, b)| b.text.as_str()).collect();
@@ -265,6 +272,18 @@ fn is_allowed_svg_tag(tag: &str) -> bool {
         "svg" | "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
             | "text" | "tspan" | "defs" | "clippath" | "lineargradient" | "radialgradient" | "stop"
             | "image" | "use" | "title" | "desc"
+    )
+}
+
+#[rustfmt::skip]
+fn is_allowed_mathml_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "math" | "mrow" | "mi" | "mn" | "mo" | "mtext" | "mspace" | "ms"
+            | "mfrac" | "msqrt" | "mroot" | "msup" | "msub" | "msubsup"
+            | "munder" | "mover" | "munderover" | "mmultiscripts" | "mprescripts" | "none"
+            | "mtable" | "mtr" | "mtd" | "mstyle" | "mpadded" | "mphantom"
+            | "menclose" | "mfenced" | "semantics"
     )
 }
 
@@ -330,13 +349,13 @@ fn rewrite_image_src(raw: &str, ctx: &SanitizeCtx<'_, '_>) -> Option<String> {
     Some(encode_asset_url(ctx.book_id, clean_path))
 }
 
-fn serialize_children<'doc>(parent: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, in_svg: bool) {
+fn serialize_children<'doc>(parent: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, ns: ForeignNs) {
     for child in parent.children() {
         match child.value() {
             Node::Text(t) => escape_html(t, out),
             Node::Element(_) => {
                 if let Some(el) = ElementRef::wrap(child) {
-                    serialize_element(el, ctx, out, in_svg);
+                    serialize_element(el, ctx, out, ns);
                 }
             }
             _ => {}
@@ -344,7 +363,7 @@ fn serialize_children<'doc>(parent: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 
     }
 }
 
-fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, in_svg: bool) {
+fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, ns: ForeignNs) {
     let tag = el.value().name().to_ascii_lowercase();
     if is_dropped_subtree_tag(&tag) {
         return;
@@ -377,17 +396,30 @@ fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>
         return;
     }
 
-    let next_in_svg = in_svg || tag == "svg";
-    let allowed = if next_in_svg { is_allowed_svg_tag(&tag) } else { is_allowed_html_tag(&tag) };
+    // Drop `<annotation>` / `<annotation-xml>` inside MathML so LaTeX/XML alt text does not leak beside rendered math.
+    if ns == ForeignNs::MathMl && matches!(tag.as_str(), "annotation" | "annotation-xml") {
+        return;
+    }
+
+    let next_ns = match ns {
+        ForeignNs::Html if tag == "svg" => ForeignNs::Svg,
+        ForeignNs::Html if tag == "math" => ForeignNs::MathMl,
+        other => other,
+    };
+    let allowed = match next_ns {
+        ForeignNs::Html => is_allowed_html_tag(&tag),
+        ForeignNs::Svg => is_allowed_svg_tag(&tag),
+        ForeignNs::MathMl => is_allowed_mathml_tag(&tag),
+    };
     let block = ctx.take_block(el);
 
     if !allowed {
         // Unwrap unknown non-dangerous wrapper tags (e.g. EPUB XML custom wrappers) so text is never lost.
-        serialize_children(el, ctx, out, in_svg);
+        serialize_children(el, ctx, out, ns);
         return;
     }
 
-    let emit_tag = if next_in_svg { canonical_svg_tag(&tag) } else { tag.as_str() };
+    let emit_tag = if next_ns == ForeignNs::Svg { canonical_svg_tag(&tag) } else { tag.as_str() };
     out.push('<');
     out.push_str(emit_tag);
     if let Some(b) = block {
@@ -398,27 +430,27 @@ fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>
     if is_footnote_element(&el) {
         write_attr("data-lecto-footnote", "1", out);
     }
-    if let Some(align) = extract_safe_align(&el).filter(|_| !next_in_svg) {
+    if let Some(align) = extract_safe_align(&el).filter(|_| next_ns == ForeignNs::Html) {
         write_attr("data-lecto-align", align, out);
     }
-    serialize_attributes(&el, &tag, next_in_svg, ctx, out);
+    serialize_attributes(&el, &tag, next_ns, ctx, out);
     out.push('>');
 
-    if !next_in_svg && is_void_html_tag(&tag) {
+    if next_ns == ForeignNs::Html && is_void_html_tag(&tag) {
         return;
     }
-    serialize_children(el, ctx, out, next_in_svg);
+    serialize_children(el, ctx, out, next_ns);
     out.push_str("</");
     out.push_str(emit_tag);
     out.push('>');
 }
 
-fn serialize_attributes(el: &ElementRef<'_>, tag: &str, in_svg: bool, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
+fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
     // Allowlist only: event handlers, `style`, `srcdoc` etc. never match below.
     for (k, v) in el.value().attrs() {
         let kl = k.to_ascii_lowercase();
 
-        if in_svg {
+        if ns == ForeignNs::Svg {
             if tag == "image" && (kl == "href" || kl == "xlink:href") {
                 if let Some(rewritten) = rewrite_image_src(v, ctx) {
                     write_attr("href", &rewritten, out);
@@ -442,6 +474,20 @@ fn serialize_attributes(el: &ElementRef<'_>, tag: &str, in_svg: bool, ctx: &Sani
                 _ => continue,
             };
             write_attr(out_name, v, out);
+            continue;
+        }
+
+        if ns == ForeignNs::MathMl {
+            if matches!(
+                kl.as_str(),
+                "display" | "mathvariant" | "mathsize" | "stretchy" | "symmetric" | "maxsize" | "minsize"
+                    | "largeop" | "movablelimits" | "accent" | "accentunder" | "lspace" | "rspace"
+                    | "linethickness" | "numalign" | "denomalign" | "bevelled" | "open" | "close" | "separators"
+                    | "columnalign" | "rowalign" | "columnlines" | "rowlines" | "frame" | "rowspan" | "columnspan"
+                    | "width" | "height" | "depth" | "notation" | "dir" | "id"
+            ) {
+                write_attr(&kl, v, out);
+            }
             continue;
         }
 
@@ -489,7 +535,7 @@ fn serialize_attributes(el: &ElementRef<'_>, tag: &str, in_svg: bool, ctx: &Sani
         }
     }
 
-    if !in_svg && tag == "img" {
+    if ns == ForeignNs::Html && tag == "img" {
         write_attr("loading", "lazy", out);
         write_attr("decoding", "async", out);
     }
@@ -558,6 +604,39 @@ mod tests {
         assert!(sanitized.contains("src=\"/api/v1/books/book-1/assets/Images/fig%201.png\""));
         assert!(sanitized.contains("href=\"/api/v1/books/book-1/assets/Images/cover.jpg\""));
         assert!(sanitized.contains("viewBox=\"0 0 100 100\""));
+    }
+
+    #[test]
+    fn preserves_mathml_and_drops_annotations() {
+        let html = r##"<?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+          <head>
+            <link rel="stylesheet" href="../Styles/book.css" />
+            <style>.sub { font-weight: bold; color: red; }</style>
+          </head>
+          <body>
+            <p class="sub" style="font-style: italic; color: blue">Intro text.</p>
+            <math display="block" class="eq">
+              <semantics>
+                <mfrac><mi>a</mi><mi>b</mi></mfrac>
+                <annotation encoding="application/x-tex">\frac{a}{b}</annotation>
+                <annotation-xml encoding="MathML-Content"><apply/></annotation-xml>
+              </semantics>
+            </math>
+          </body>
+        </html>"##;
+
+        let out = sanitize_and_annotate_chapter(html, "b1", "Text/ch01.xhtml");
+        assert_eq!(out.blocks.len(), 1); // MathML excluded from translatable blocks
+        assert!(!out.html.contains("class="));
+        assert!(!out.html.contains("style="));
+        assert!(out.html.contains("<math display=\"block\">"));
+        assert!(out.html.contains("<semantics>"));
+        assert!(out.html.contains("<mfrac><mi>a</mi><mi>b</mi></mfrac>"));
+        assert!(out.html.contains("</semantics>"));
+        assert!(out.html.contains("</math>"));
+        assert!(!out.html.contains("\\frac{a}{b}"));
+        assert!(!out.html.contains("<annotation"));
     }
 
     #[test]

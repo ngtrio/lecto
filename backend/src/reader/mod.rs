@@ -42,8 +42,6 @@ pub struct HighlightDto {
     pub created_at: DateTime<Utc>,
 }
 
-const HIGHLIGHT_COLS: &str = "id, book_id, spine_href, chapter_title, anchor, block_index, quoted_text, prefix_context, suffix_context, color, note, created_at";
-
 #[derive(Debug, Deserialize)]
 pub struct ChapterContentQuery {
     pub href: String,
@@ -244,9 +242,9 @@ pub async fn list_highlights(
     Path(book_id): Path<String>,
 ) -> AppResult<Json<Vec<HighlightDto>>> {
     ensure_book_exists(&state.db, &book_id).await?;
-    let rows: Vec<HighlightDto> = sqlx::query_as(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC"
-    ))
+    let rows: Vec<HighlightDto> = sqlx::query_as(
+        "SELECT * FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC",
+    )
     .bind(&user.id)
     .bind(&book_id)
     .fetch_all(&state.db)
@@ -318,9 +316,7 @@ pub async fn update_highlight(
     Path(id): Path<String>,
     Json(req): Json<UpdateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
-    let mut item: HighlightDto = sqlx::query_as(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE id = ? AND user_id = ?"
-    ))
+    let mut item: HighlightDto = sqlx::query_as("SELECT * FROM highlights WHERE id = ? AND user_id = ?")
     .bind(&id)
     .bind(&user.id)
     .fetch_optional(&state.db)
@@ -362,9 +358,9 @@ pub async fn export_highlights_md(
     Path(book_id): Path<String>,
 ) -> AppResult<Response> {
     let book = load_book(&state.db, &book_id).await?;
-    let dtos: Vec<HighlightDto> = sqlx::query_as(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC"
-    ))
+    let dtos: Vec<HighlightDto> = sqlx::query_as(
+        "SELECT * FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC",
+    )
     .bind(&user.id)
     .bind(&book_id)
     .fetch_all(&state.db)

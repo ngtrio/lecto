@@ -37,10 +37,8 @@ pub struct BookRow {
     pub created_at: DateTime<Utc>,
 }
 
-const BOOK_COLS: &str = "id, sha256, original_filename, file_size, title, authors, language, description, publisher, isbn, cover_hash, toc_json, chapter_count, created_at";
-
 pub async fn load_book(db: &DbPool, id: &str) -> AppResult<BookRow> {
-    sqlx::query_as(&format!("SELECT {BOOK_COLS} FROM books WHERE id = ?"))
+    sqlx::query_as("SELECT * FROM books WHERE id = ?")
         .bind(id)
         .fetch_optional(db)
         .await?
@@ -267,7 +265,7 @@ pub async fn upload_books(
         }
 
         let sha256 = compute_sha256(&bytes);
-        if let Some(existing) = sqlx::query_as::<_, BookRow>(&format!("SELECT {BOOK_COLS} FROM books WHERE sha256 = ?"))
+        if let Some(existing) = sqlx::query_as::<_, BookRow>("SELECT * FROM books WHERE sha256 = ?")
             .bind(&sha256)
             .fetch_optional(&state.db)
             .await?
@@ -426,7 +424,7 @@ pub async fn list_books(
     AuthUser(user): AuthUser,
     Query(query): Query<ListBooksQuery>,
 ) -> AppResult<Json<BookListResponse>> {
-    let all_books: Vec<BookRow> = sqlx::query_as(&format!("SELECT {BOOK_COLS} FROM books ORDER BY created_at DESC")).fetch_all(&state.db).await?;
+    let all_books: Vec<BookRow> = sqlx::query_as("SELECT * FROM books ORDER BY created_at DESC").fetch_all(&state.db).await?;
     let (mut summaries, _) = hydrate_books(&state, &user.id, all_books).await?;
 
     let status_counts = StatusCounts {

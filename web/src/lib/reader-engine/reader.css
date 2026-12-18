@@ -261,6 +261,17 @@
   overflow: hidden;
 }
 
+.lecto-reader-article math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", math;
+  font-size: 1.04em;
+}
+.lecto-reader-article math[display="block"] {
+  display: block;
+  margin: 1.1em auto;
+  overflow-x: auto;
+  text-align: center;
+}
+
 /* ============================================================================
  * Bilingual Pairing, Optical Spotlight Focus & Mist Veil
  * ============================================================================ */
