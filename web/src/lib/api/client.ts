@@ -57,7 +57,6 @@ export interface ChapterContentDto {
   section_count: number;
   title: string;
   html: string;
-  css: string;
   blocks: { block_index: number; unit_count: number }[];
   footnotes: Record<string, string>;
   total_units: number;

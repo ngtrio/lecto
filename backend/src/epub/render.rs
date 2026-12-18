@@ -8,7 +8,7 @@ use scraper::{ElementRef, Html, Node, Selector};
 use serde::Serialize;
 
 use super::{
-    chapter_root, collect_blocks, css, dir_prefix, has_semantic, is_cjk, is_dropped_subtree_tag,
+    chapter_root, collect_blocks, dir_prefix, has_semantic, is_cjk, is_dropped_subtree_tag,
     is_hidden_element, is_pagebreak_element, join_rel_href, normalize_rel_href, normalize_whitespace,
     TranslatableBlock,
 };
@@ -47,11 +47,10 @@ pub struct ChapterBlockMeta {
     pub unit_count: usize,
 }
 
-/// Sanitized chapter body with scoped publisher CSS, block annotations, and reading-length statistics.
+/// Sanitized chapter body with block annotations and reading-length statistics.
 #[derive(Debug, Clone, Serialize)]
 pub struct RenderedChapter {
     pub html: String,
-    pub css: String,
     pub blocks: Vec<ChapterBlockMeta>,
     pub footnotes: HashMap<String, String>,
     pub total_units: usize,
@@ -188,30 +187,13 @@ enum ForeignNs {
     MathMl,
 }
 
-fn is_print_only_media(media: Option<&str>) -> bool {
-    media.is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
-}
-
-fn is_css_mime_attr(mime: Option<&str>) -> bool {
-    match mime.map(|m| m.split(';').next().unwrap_or("").trim()) {
-        None | Some("") => true,
-        Some(base) => base.eq_ignore_ascii_case("text/css"),
-    }
-}
-
 /// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
-/// sanitize linked + inline stylesheets, and stamp `data-lecto-block` on every extracted block.
-pub fn sanitize_and_annotate_chapter(
-    html_str: &str,
-    book_id: &str,
-    chapter_href: &str,
-    load_stylesheet: impl FnMut(&str) -> Option<String>,
-) -> RenderedChapter {
+/// and stamp `data-lecto-block` on exactly the blocks `extract_blocks_from_html` returns.
+pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href: &str) -> RenderedChapter {
     let doc = Html::parse_document(html_str);
     let chapter_norm = normalize_rel_href(chapter_href);
     let root = chapter_root(&doc);
     let blocks = collect_blocks(root);
-    let css = collect_and_sanitize_chapter_css(&doc, &chapter_norm, load_stylesheet);
 
     // Pass 1: discover footnote/endnote elements with IDs so `<a href="#fn1">` can be tagged `data-lecto-noteref`.
     let mut footnote_ids = HashSet::new();
@@ -243,53 +225,7 @@ pub fn sanitize_and_annotate_chapter(
         .map(|((_, b), unit_count)| ChapterBlockMeta { block_index: b.block_index, unit_count })
         .collect();
 
-    RenderedChapter { html, css, blocks, footnotes, total_units, unit }
-}
-
-fn collect_and_sanitize_chapter_css(
-    doc: &Html,
-    chapter_norm: &str,
-    mut load_stylesheet: impl FnMut(&str) -> Option<String>,
-) -> String {
-    let chapter_dir = dir_prefix(chapter_norm);
-    let link_sel = Selector::parse("link[href]").unwrap();
-    let style_sel = Selector::parse("style").unwrap();
-    let mut seen = HashSet::new();
-    let mut sheets = Vec::new();
-
-    for el in doc.select(&link_sel) {
-        let rel = el.value().attr("rel").unwrap_or("");
-        let is_sheet = rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
-            && !rel.split_whitespace().any(|t| t.eq_ignore_ascii_case("alternate"));
-        if !is_sheet
-            || is_print_only_media(el.value().attr("media"))
-            || !is_css_mime_attr(el.value().attr("type"))
-        {
-            continue;
-        }
-        let Some(raw) = el.value().attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if raw.contains(':') || raw.to_ascii_lowercase().ends_with(".xpgt") {
-            continue;
-        }
-        let resolved = join_rel_href(&chapter_dir, raw);
-        let clean = resolved.split('#').next().unwrap_or(&resolved);
-        if !clean.is_empty()
-            && seen.insert(clean.to_string())
-            && let Some(sheet) = load_stylesheet(clean)
-        {
-            sheets.push(sheet);
-        }
-    }
-
-    for el in doc.select(&style_sel) {
-        if !is_print_only_media(el.value().attr("media")) && is_css_mime_attr(el.value().attr("type")) {
-            sheets.push(el.text().collect());
-        }
-    }
-
-    css::sanitize_stylesheets(sheets.iter().map(String::as_str))
+    RenderedChapter { html, blocks, footnotes, total_units, unit }
 }
 
 fn is_footnote_element(el: &ElementRef<'_>) -> bool {
@@ -365,11 +301,26 @@ fn is_void_html_tag(tag: &str) -> bool {
 }
 
 fn extract_safe_align(el: &ElementRef<'_>) -> Option<&'static str> {
-    match el.value().attr("align")?.trim().to_ascii_lowercase().as_str() {
-        "center" => Some("center"),
-        "right" => Some("right"),
-        _ => None,
+    if let Some(align) = el.value().attr("align") {
+        match align.trim().to_ascii_lowercase().as_str() {
+            "center" => return Some("center"),
+            "right" => return Some("right"),
+            _ => {}
+        }
     }
+    let style = el.value().attr("style")?;
+    for decl in style.split(';') {
+        if let Some((prop, val)) = decl.split_once(':')
+            && prop.trim().eq_ignore_ascii_case("text-align")
+        {
+            match val.split('!').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "center" => return Some("center"),
+                "right" | "end" => return Some("right"),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn rewrite_image_src(raw: &str, ctx: &SanitizeCtx<'_, '_>) -> Option<String> {
@@ -494,24 +445,8 @@ fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>
     out.push('>');
 }
 
-fn serialize_prefixed_classes(raw: &str, out: &mut String) {
-    let mut tokens = raw.split_whitespace().filter(|t| css::is_safe_class_token(t)).peekable();
-    if tokens.peek().is_none() {
-        return;
-    }
-    out.push_str(" class=\"");
-    for (i, tok) in tokens.enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(css::EPUB_CLASS_PREFIX);
-        out.push_str(tok);
-    }
-    out.push('"');
-}
-
 fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
-    // Allowlist only: event handlers, `srcdoc`, unsafe styles/protocols never match below.
+    // Allowlist only: event handlers, `style`, `srcdoc` etc. never match below.
     for (k, v) in el.value().attrs() {
         let kl = k.to_ascii_lowercase();
 
@@ -543,10 +478,6 @@ fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &San
         }
 
         if ns == ForeignNs::MathMl {
-            if kl == "class" {
-                serialize_prefixed_classes(v, out);
-                continue;
-            }
             if matches!(
                 kl.as_str(),
                 "display" | "mathvariant" | "mathsize" | "stretchy" | "symmetric" | "maxsize" | "minsize"
@@ -597,12 +528,6 @@ fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &San
                     }
                 }
             }
-            (_, "class") => serialize_prefixed_classes(v, out),
-            (_, "style") => {
-                if let Some(clean_style) = css::sanitize_inline_style(v) {
-                    write_attr("style", &clean_style, out);
-                }
-            }
             (_, "id" | "lang" | "dir" | "title" | "alt" | "colspan" | "rowspan" | "start" | "reversed" | "scope") => {
                 write_attr(&kl, v, out);
             }
@@ -650,7 +575,7 @@ mod tests {
           <body>
             <span epub:type="pagebreak" role="doc-pagebreak" id="pg12">Page 12</span>
             <h1 style="text-align: center; color: red" onclick="evil()">Chapter 1</h1>
-            <p align="right">Read the <a href="#fn1" epub:type="noteref">note</a> and <a href="javascript:alert(2)">bad link</a>.</p>
+            <p>Read the <a href="#fn1" epub:type="noteref">note</a> and <a href="javascript:alert(2)">bad link</a>.</p>
             <img src="../Images/fig 1.png" onerror="alert(3)" alt="Figure" />
             <svg viewBox="0 0 100 100"><image xlink:href="../Images/cover.jpg"/><script>evil()</script></svg>
             <iframe src="https://evil.test"></iframe>
@@ -659,7 +584,7 @@ mod tests {
         </html>"##;
 
         let extracted = extract_blocks_from_html(html);
-        let out = sanitize_and_annotate_chapter(html, "book-1", "Text/ch01.xhtml", |_| None);
+        let out = sanitize_and_annotate_chapter(html, "book-1", "Text/ch01.xhtml");
 
         assert_eq!(out.blocks.len(), extracted.len());
         for b in &extracted {
@@ -674,8 +599,7 @@ mod tests {
             assert!(!sanitized.contains(banned), "leaked {banned}");
         }
         assert!(sanitized.contains("data-lecto-pagebreak=\"12\""));
-        assert!(sanitized.contains("style=\"text-align:center\""));
-        assert!(sanitized.contains("data-lecto-align=\"right\""));
+        assert!(sanitized.contains("data-lecto-align=\"center\""));
         assert!(sanitized.contains("data-lecto-noteref=\"fn1\""));
         assert!(sanitized.contains("src=\"/api/v1/books/book-1/assets/Images/fig%201.png\""));
         assert!(sanitized.contains("href=\"/api/v1/books/book-1/assets/Images/cover.jpg\""));
@@ -683,52 +607,36 @@ mod tests {
     }
 
     #[test]
-    fn preserves_scoped_publisher_css_prefixed_classes_and_mathml() {
+    fn preserves_mathml_and_drops_annotations() {
         let html = r##"<?xml version="1.0" encoding="utf-8"?>
         <html xmlns="http://www.w3.org/1999/xhtml">
           <head>
-            <link rel="stylesheet" type="application/vnd.adobe-page-template+xml" href="../Styles/page-template.xpgt" />
             <link rel="stylesheet" href="../Styles/book.css" />
-            <link rel="stylesheet" media="print" href="../Styles/print.css" />
-            <style>.sub { font-weight: bold !important; color: red; }</style>
+            <style>.sub { font-weight: bold; color: red; }</style>
           </head>
           <body>
-            <p class="sub lead" style="font-style: italic; color: blue">Intro text.</p>
-            <math display="block">
+            <p class="sub" style="font-style: italic; color: blue">Intro text.</p>
+            <math display="block" class="eq">
               <semantics>
                 <mfrac><mi>a</mi><mi>b</mi></mfrac>
                 <annotation encoding="application/x-tex">\frac{a}{b}</annotation>
+                <annotation-xml encoding="MathML-Content"><apply/></annotation-xml>
               </semantics>
             </math>
           </body>
         </html>"##;
 
-        let mut loaded_hrefs = Vec::new();
-        let out = sanitize_and_annotate_chapter(html, "b1", "Text/ch01.xhtml", |href| {
-            loaded_hrefs.push(href.to_string());
-            Some(".lead { font-size: 1.4em; margin-left: 2em; background: yellow; }".into())
-        });
-        assert_eq!(loaded_hrefs, vec!["Styles/book.css"]);
-
+        let out = sanitize_and_annotate_chapter(html, "b1", "Text/ch01.xhtml");
         assert_eq!(out.blocks.len(), 1); // MathML excluded from translatable blocks
-        assert!(out.html.contains("class=\"epub-sub epub-lead\""));
-        assert!(out.html.contains("style=\"font-style:italic\""));
-        assert!(!out.html.contains("color:blue"));
+        assert!(!out.html.contains("class="));
+        assert!(!out.html.contains("style="));
         assert!(out.html.contains("<math display=\"block\">"));
         assert!(out.html.contains("<semantics>"));
         assert!(out.html.contains("<mfrac><mi>a</mi><mi>b</mi></mfrac>"));
         assert!(out.html.contains("</semantics>"));
         assert!(out.html.contains("</math>"));
         assert!(!out.html.contains("\\frac{a}{b}"));
-
-        assert!(out.css.starts_with("@layer epub-publisher{"));
-        assert!(out.css.contains(".lecto-reader-article .epub-lead"));
-        assert!(out.css.contains("font-size:1.4em"));
-        assert!(out.css.contains("margin-left:2em"));
-        assert!(out.css.contains(".lecto-reader-article .epub-sub"));
-        assert!(!out.css.contains("!important"));
-        assert!(!out.css.contains("yellow"));
-        assert!(!out.css.contains("red"));
+        assert!(!out.html.contains("<annotation"));
     }
 
     #[test]

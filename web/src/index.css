@@ -1,4 +1,3 @@
-@layer theme, base, lecto-base, epub-publisher, lecto-user, components, utilities;
 @import "tailwindcss";
 
 :root {

@@ -89,7 +89,6 @@ export class LectoReaderEngine {
   private destroyed = false;
 
   private rootEl: HTMLDivElement;
-  private publisherStyleEl: HTMLStyleElement;
   private scrollerEl: HTMLDivElement;
   private stageEl: HTMLDivElement;
   private headerSlotEl: HTMLDivElement;
@@ -137,8 +136,6 @@ export class LectoReaderEngine {
       return el;
     };
     this.rootEl = div('lecto-reader-root');
-    this.publisherStyleEl = document.createElement('style');
-    this.publisherStyleEl.setAttribute('data-lecto-epub-css', '1');
     this.scrollerEl = div('lecto-reader-scroller');
     this.stageEl = div('lecto-reader-stage');
     this.headerSlotEl = div('lecto-chapter-header-slot');
@@ -148,7 +145,7 @@ export class LectoReaderEngine {
 
     this.stageEl.append(this.headerSlotEl, this.articleEl, this.footerSlotEl);
     this.scrollerEl.appendChild(this.stageEl);
-    this.rootEl.append(this.publisherStyleEl, this.scrollerEl);
+    this.rootEl.appendChild(this.scrollerEl);
     this.container.replaceChildren(this.rootEl);
 
     this.bindEvents();
@@ -433,8 +430,7 @@ export class LectoReaderEngine {
     this.activeSpineHref = normalizeRelHref(chapter.spine_href);
     this.clearSelection();
 
-    // Mount sanitized chapter styles + HTML and attach non-destructive bilingual wrappers
-    this.publisherStyleEl.textContent = chapter.css;
+    // Mount sanitized HTML and attach non-destructive bilingual wrappers
     this.articleEl.innerHTML = chapter.html;
     this.mountBilingualWrappers();
     this.indexUnitStats(chapter);
