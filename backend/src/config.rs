@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
+    pub books_dir: PathBuf,
     pub database_url: String,
     pub secret_key: [u8; 32],
     pub port: u16,
@@ -14,10 +15,14 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        let data_dir = std::env::var("LECTO_DATA_DIR")
+        let data_dir = std::env::var("LECTO_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("./data"));
+        let books_dir = std::env::var("LECTO_BOOKS_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("./data"));
+            .unwrap_or_else(|| data_dir.join("books"));
         std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&books_dir)?;
 
         let database_url = std::env::var("LECTO_DATABASE_URL")
             .ok()
@@ -30,18 +35,20 @@ impl AppConfig {
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
             .unwrap_or(false);
 
-        Ok(Self {
-            data_dir,
-            database_url,
-            secret_key,
-            port,
-            cookie_secure,
-        })
+        Ok(Self { data_dir, books_dir, database_url, secret_key, port, cookie_secure })
     }
 
     pub fn for_test(data_dir: PathBuf) -> Self {
+        let books_dir = data_dir.join("books");
+        Self::for_test_with_books_dir(data_dir, books_dir)
+    }
+
+    pub fn for_test_with_books_dir(data_dir: PathBuf, books_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&books_dir);
         Self {
             data_dir,
+            books_dir,
             database_url: "sqlite::memory:".into(),
             secret_key: [42u8; 32],
             port: 0,

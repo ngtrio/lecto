@@ -3,6 +3,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::storage::StorageError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("{0}")]
@@ -24,6 +26,17 @@ pub enum AppError {
 impl AppError {
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(anyhow::anyhow!(msg.into()))
+    }
+}
+
+impl From<StorageError> for AppError {
+    fn from(e: StorageError) -> Self {
+        match e {
+            StorageError::NotFound => Self::NotFound("文件不存在".into()),
+            StorageError::MissingChapter(m) => Self::NotFound(m),
+            StorageError::ForbiddenAsset(m) => Self::Forbidden(format!("禁止访问的资源: {m}")),
+            StorageError::Epub(m) | StorageError::Io(m) => Self::internal(m),
+        }
     }
 }
 

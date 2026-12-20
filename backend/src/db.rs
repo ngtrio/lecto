@@ -38,4 +38,3 @@ pub async fn ensure_book_exists(db: &DbPool, book_id: &str) -> AppResult<()> {
         .await?;
     exists.map(|_| ()).ok_or_else(|| AppError::NotFound("书籍不存在".to_string()))
 }
-

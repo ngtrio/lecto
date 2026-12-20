@@ -1,9 +1,8 @@
-//! Reader domain: streaming EPUB manifest/chapters/assets,
+//! Reader domain: streaming sanitized EPUB manifest/chapters/assets,
 //! per-user Highlights & Notes CRUD, and Obsidian-friendly Markdown export.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -18,13 +17,12 @@ use uuid::Uuid;
 
 use crate::auth::{AuthUser, OkResponse};
 use crate::db::ensure_book_exists;
-use crate::epub::{BookManifest, ChapterContent, EpubArchive, EpubError, TocItem};
+use crate::epub::{flatten_toc, BookManifest, ChapterContent, TocItem};
 use crate::error::{AppError, AppResult};
-use crate::library::{epub_blob_key, load_book, BookRow};
+use crate::library::{load_book, BookRow};
 use crate::state::AppState;
-use crate::storage::BlobKind;
 
-pub const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
+const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct HighlightDto {
@@ -79,16 +77,6 @@ fn require_non_empty<'a>(val: &'a str, msg: &str) -> AppResult<&'a str> {
     if s.is_empty() { Err(AppError::BadRequest(msg.into())) } else { Ok(s) }
 }
 
-fn flatten_toc_order(items: &[TocItem], out: &mut Vec<(String, String)>) {
-    for item in items {
-        let base_href = item.href.split('#').next().unwrap_or(&item.href).trim().to_string();
-        if !base_href.is_empty() && !out.iter().any(|(h, _)| h == &base_href) {
-            out.push((base_href, item.title.clone()));
-        }
-        flatten_toc_order(&item.children, out);
-    }
-}
-
 fn yaml_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', "")
 }
@@ -112,7 +100,13 @@ fn export_highlights_markdown(
 
     let author_display = if book.authors.trim().is_empty() { "未知作者" } else { book.authors.trim() };
     let _ = writeln!(out, "# {}\n", book.title.trim());
-    let _ = writeln!(out, "> 作者：{} · 导出于 {} · 共 {} 条划线\n", author_display, exported_at.format("%Y-%m-%d"), items.len());
+    let _ = writeln!(
+        out,
+        "> 作者：{} · 导出于 {} · 共 {} 条划线\n",
+        author_display,
+        exported_at.format("%Y-%m-%d"),
+        items.len()
+    );
 
     if items.is_empty() {
         out.push_str("*暂无划线或笔记。*\n");
@@ -120,9 +114,9 @@ fn export_highlights_markdown(
     }
 
     let mut toc_flat = Vec::new();
-    flatten_toc_order(toc, &mut toc_flat);
-    let toc_order: HashMap<String, usize> = toc_flat.iter().enumerate().map(|(i, (h, _))| (h.clone(), i)).collect();
-    let toc_title: HashMap<String, String> = toc_flat.into_iter().collect();
+    flatten_toc(toc, &mut toc_flat);
+    let toc_map: HashMap<String, (usize, String)> =
+        toc_flat.into_iter().enumerate().map(|(i, (h, t))| (h, (i, t))).collect();
 
     let mut idx_by_href: HashMap<String, usize> = HashMap::new();
     let mut groups: Vec<(String, (usize, usize), Vec<&HighlightDto>)> = Vec::new();
@@ -131,16 +125,17 @@ fn export_highlights_markdown(
         if let Some(&idx) = idx_by_href.get(&href) {
             groups[idx].2.push(h);
         } else {
+            let toc_entry = toc_map.get(&href);
             let title = if !h.chapter_title.trim().is_empty() {
                 h.chapter_title.trim().to_string()
-            } else if let Some(t) = toc_title.get(&href) {
+            } else if let Some((_, t)) = toc_entry {
                 t.clone()
             } else if !href.is_empty() {
                 href.clone()
             } else {
                 "未分章节".into()
             };
-            let toc_pos = toc_order.get(&href).copied().unwrap_or(usize::MAX);
+            let toc_pos = toc_entry.map_or(usize::MAX, |(i, _)| *i);
             idx_by_href.insert(href, groups.len());
             groups.push((title, (toc_pos, pos), vec![h]));
         }
@@ -148,13 +143,21 @@ fn export_highlights_markdown(
     groups.sort_by_key(|g| g.1);
 
     for (g_idx, (title, _, entries)) in groups.into_iter().enumerate() {
-        if g_idx > 0 { out.push_str("\n---\n\n"); }
+        if g_idx > 0 {
+            out.push_str("\n---\n\n");
+        }
         let _ = writeln!(out, "## {title}\n");
         for (e_idx, h) in entries.into_iter().enumerate() {
-            if e_idx > 0 { out.push('\n'); }
+            if e_idx > 0 {
+                out.push('\n');
+            }
             for line in h.quoted_text.trim().lines() {
                 let l = line.trim();
-                if l.is_empty() { out.push_str(">\n"); } else { let _ = writeln!(out, "> {l}"); }
+                if l.is_empty() {
+                    out.push_str(">\n");
+                } else {
+                    let _ = writeln!(out, "> {l}");
+                }
             }
             out.push('\n');
             let note = h.note.trim();
@@ -167,39 +170,13 @@ fn export_highlights_markdown(
     out
 }
 
-fn map_epub_err(e: EpubError) -> AppError {
-    match e {
-        EpubError::MissingEntry(m) => AppError::NotFound(m),
-        EpubError::ForbiddenAsset(m) => AppError::Forbidden(format!("禁止访问的资源: {m}")),
-        EpubError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => AppError::NotFound("电子书文件缺失".into()),
-        other => AppError::internal(format!("解析电子书失败: {other}")),
-    }
-}
-
-async fn with_archive<T, F>(state: &AppState, book_id: &str, op: F) -> AppResult<(BookRow, T)>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut EpubArchive<File>) -> Result<T, EpubError> + Send + 'static,
-{
-    let book = load_book(&state.db, book_id).await?;
-    let path = state.storage.path(BlobKind::Book, &epub_blob_key(&book.sha256));
-    let out = tokio::task::spawn_blocking(move || {
-        let mut ar = EpubArchive::open_file(&path)?;
-        op(&mut ar)
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("读取电子书失败: {e}")))?
-    .map_err(map_epub_err)?;
-    Ok((book, out))
-}
-
 pub async fn get_book_manifest(
     State(state): State<AppState>,
     AuthUser(_): AuthUser,
     Path(book_id): Path<String>,
 ) -> AppResult<Json<BookManifest>> {
-    let (_, manifest) = with_archive(&state, &book_id, |ar| ar.read_manifest()).await?;
-    Ok(Json(manifest))
+    let book = load_book(&state.db, &book_id).await?;
+    Ok(Json((*state.storage.get_manifest(book.as_ref()).await?).clone()))
 }
 
 pub async fn get_chapter_content(
@@ -208,10 +185,9 @@ pub async fn get_chapter_content(
     Path(book_id): Path<String>,
     Query(query): Query<ChapterContentQuery>,
 ) -> AppResult<Json<ChapterContent>> {
-    let href = require_non_empty(&query.href, "href 不能为空")?.to_string();
-    let bid = book_id.clone();
-    let (_, content) = with_archive(&state, &book_id, move |ar| ar.read_chapter_content(&bid, &href)).await?;
-    Ok(Json(content))
+    let href = require_non_empty(&query.href, "href 不能为空")?;
+    let book = load_book(&state.db, &book_id).await?;
+    Ok(Json(state.storage.read_chapter_content(book.as_ref(), href).await?))
 }
 
 pub async fn get_book_asset(
@@ -219,14 +195,14 @@ pub async fn get_book_asset(
     AuthUser(_): AuthUser,
     Path((book_id, asset_path)): Path<(String, String)>,
 ) -> AppResult<Response> {
-    let req_path = asset_path.clone();
-    let (book, (bytes, mime)) = with_archive(&state, &book_id, move |ar| ar.read_asset(&req_path)).await?;
+    let book = load_book(&state.db, &book_id).await?;
+    let (bytes, mime) = state.storage.read_book_asset(book.as_ref(), &asset_path).await?;
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime.as_str())
         .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
-        .header(ETAG, format!("\"{}:{}\"", &book.sha256[..book.sha256.len().min(16)], asset_path))
+        .header(ETAG, format!("\"{}:{asset_path}\"", book.id))
         .header("X-Content-Type-Options", "nosniff");
 
     if mime.eq_ignore_ascii_case("image/svg+xml") {
@@ -317,11 +293,11 @@ pub async fn update_highlight(
     Json(req): Json<UpdateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
     let mut item: HighlightDto = sqlx::query_as("SELECT * FROM highlights WHERE id = ? AND user_id = ?")
-    .bind(&id)
-    .bind(&user.id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("划线记录不存在".into()))?;
+        .bind(&id)
+        .bind(&user.id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("划线记录不存在".into()))?;
 
     if let Some(color) = req.color { item.color = validate_color(&color)?.to_string(); }
     if let Some(note) = req.note { item.note = note.trim().to_string(); }
@@ -366,8 +342,9 @@ pub async fn export_highlights_md(
     .fetch_all(&state.db)
     .await?;
 
-    let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
-    let markdown = export_highlights_markdown(&book, &toc, &dtos, Utc::now());
+    let manifest = state.storage.get_manifest(book.as_ref()).await.ok();
+    let toc = manifest.as_deref().map_or(&[][..], |m| m.toc.as_slice());
+    let markdown = export_highlights_markdown(&book, toc, &dtos, Utc::now());
 
     Response::builder()
         .status(StatusCode::OK)

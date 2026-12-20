@@ -1,33 +1,54 @@
-//! Pure read-only EPUB inspection, deterministic HTML5 TranslatableBlock extraction,
-//! sanitized chapter streaming, and zero-cost translation preflight.
+//! Read-only EPUB parsing backed by `rbook`, deterministic HTML5 `TranslatableBlock`
+//! extraction, sanitized chapter streaming, and translation preflight.
 
 pub mod render;
 
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Cursor, Read, Seek};
+use std::collections::HashMap;
+use std::io::{self, Cursor};
 use std::path::Path;
 
 use percent_encoding::percent_decode_str;
+use rbook::ebook::element::Href;
+use rbook::ebook::errors::{ArchiveError, EbookError};
+use rbook::ebook::toc::TocEntryKind;
+use rbook::epub::metadata::EpubVersion;
+use rbook::epub::toc::EpubTocEntry;
+use rbook::Epub;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zip::ZipArchive;
 
-pub use render::{is_safe_asset_mime, BookManifest, ChapterContent, ManifestSpineItem};
+pub use render::{BookManifest, ChapterContent, ManifestSpineItem};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EpubError {
-    #[error("无效的 EPUB 压缩包: {0}")]
-    InvalidZip(#[from] zip::result::ZipError),
+    #[error("无效的 EPUB 文件: {0}")]
+    Archive(String),
     #[error("缺少必要 EPUB 文件: {0}")]
     MissingEntry(String),
     #[error("禁止访问的 EPUB 资源: {0}")]
     ForbiddenAsset(String),
-    #[error("EPUB XML 解析失败: {0}")]
-    InvalidXml(String),
     #[error("读取 EPUB 内容失败: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
+}
+
+impl From<ArchiveError> for EpubError {
+    fn from(e: ArchiveError) -> Self {
+        match e {
+            ArchiveError::UnreadableArchive { source, .. } if source.kind() == io::ErrorKind::NotFound => Self::Io(source),
+            ArchiveError::InvalidResource { resource, .. } => Self::MissingEntry(resource.to_string()),
+            other => Self::Archive(other.to_string()),
+        }
+    }
+}
+
+impl From<EbookError> for EpubError {
+    fn from(e: EbookError) -> Self {
+        match e {
+            EbookError::Archive(a) => Self::from(a),
+            other => Self::Archive(other.to_string()),
+        }
+    }
 }
 
 pub type EpubResult<T> = Result<T, EpubError>;
@@ -39,29 +60,21 @@ pub struct TocItem {
     pub children: Vec<TocItem>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SpineItem {
-    pub href: String,
-    pub title: String,
-    pub properties: String,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CoverImage {
     pub bytes: Vec<u8>,
     pub ext: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct InspectedEpub {
+#[derive(Debug)]
+pub struct EpubMetadata {
     pub title: String,
     pub authors: String,
     pub language: String,
     pub description: String,
     pub publisher: String,
     pub isbn: String,
-    pub toc: Vec<TocItem>,
-    pub spine: Vec<SpineItem>,
+    pub chapter_count: i32,
     pub cover: Option<CoverImage>,
 }
 
@@ -72,7 +85,7 @@ pub struct TranslatableBlock {
     pub text: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PreflightChapter {
     pub spine_href: String,
     pub title: String,
@@ -81,29 +94,67 @@ pub struct PreflightChapter {
     pub block_hashes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct TranslationPreflight {
-    pub detected_language: String,
+#[derive(Debug)]
+pub struct BookPreflight {
+    detected_language: String,
     pub detected_language_label: String,
-    pub same_language: bool,
-    pub estimated_tokens: usize,
+    base_tokens: usize,
     pub chapters: Vec<PreflightChapter>,
+}
+
+impl BookPreflight {
+    /// Evaluates `(same_language, estimated_tokens)` for `target_lang` without cloning chapters.
+    pub fn eval_target(&self, target_lang: &str) -> (bool, usize) {
+        let target_base = target_lang.split('-').next().unwrap_or("zh").to_ascii_lowercase();
+        let same_language = self.detected_language == target_base;
+        let estimated_tokens = if same_language || self.base_tokens == 0 {
+            0
+        } else {
+            (self.base_tokens.max(50) as f64 * 2.85) as usize
+        };
+        (same_language, estimated_tokens)
+    }
 }
 
 pub fn compute_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub fn normalize_whitespace(s: &str) -> String {
+pub(super) fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Shared XML/HTML escaping for text nodes and quoted attribute values.
+pub(super) fn escape_xml_into(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
+pub fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    escape_xml_into(s, &mut out);
+    out
+}
+
 /// CJK ideographs, kana and hangul (punctuation excluded).
-pub fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
-    )
+pub(super) fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+}
+
+/// Unified lightweight token estimator (~0.25 token/ASCII char, ~1 token/CJK char).
+pub fn estimate_tokens(text: &str) -> usize {
+    let q: usize = text
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() { 1 } else if is_cjk(c) { 4 } else { 2 })
+        .sum();
+    q.div_ceil(4)
 }
 
 pub fn normalize_rel_href(raw: &str) -> String {
@@ -111,309 +162,257 @@ pub fn normalize_rel_href(raw: &str) -> String {
     normalize_path_segments(&percent_decode_str(base).decode_utf8_lossy())
 }
 
-/// Reusable read-only EPUB archive handle (parses container.xml + OPF once).
-pub struct EpubArchive<R: Read + Seek> {
-    zip: ZipArchive<R>,
-    opf_dir: String,
-    opf_xml: String,
-}
-
-impl<'a> EpubArchive<Cursor<&'a [u8]>> {
-    pub fn open(bytes: &'a [u8]) -> EpubResult<Self> {
-        Self::from_reader(Cursor::new(bytes))
-    }
-}
-
-impl EpubArchive<File> {
-    pub fn open_file(path: &Path) -> EpubResult<Self> {
-        Self::from_reader(File::open(path)?)
-    }
-}
-
-impl<R: Read + Seek> EpubArchive<R> {
-    fn from_reader(reader: R) -> EpubResult<Self> {
-        let mut zip = ZipArchive::new(reader)?;
-        let container_xml = read_zip_string(&mut zip, "META-INF/container.xml")?;
-        let doc = roxmltree::Document::parse(&container_xml)
-            .map_err(|e| EpubError::InvalidXml(format!("container.xml: {e}")))?;
-        let opf_path = doc
-            .descendants()
-            .find(|n| n.has_tag_name("rootfile"))
-            .and_then(|n| n.attribute("full-path"))
-            .map(|s| s.trim().trim_start_matches('/').to_string())
-            .ok_or_else(|| EpubError::MissingEntry("OPF rootfile in container.xml".into()))?;
-        let opf_dir = dir_prefix(&opf_path);
-        let opf_xml = read_zip_string(&mut zip, &opf_path)?;
-        Ok(Self { zip, opf_dir, opf_xml })
-    }
-
-    fn read_entry(&mut self, opf_rel_href: &str) -> EpubResult<String> {
-        read_zip_string(&mut self.zip, &join_zip_path(&self.opf_dir, opf_rel_href))
-    }
-
-    pub fn read_chapter_blocks(&mut self, spine_href: &str) -> EpubResult<Vec<TranslatableBlock>> {
-        Ok(extract_blocks_from_html(&self.read_entry(&normalize_rel_href(spine_href))?))
-    }
-
-    pub fn read_manifest(&mut self) -> EpubResult<BookManifest> {
-        let inspected = self.inspect("", false)?;
-        let mut spine = Vec::with_capacity(inspected.spine.len());
-        let mut total_weight = 0u64;
-        for sp in inspected.spine {
-            let full_path = join_zip_path(&self.opf_dir, &sp.href);
-            let weight = self.zip.by_name(&full_path).map(|e| e.size().max(1)).unwrap_or(1);
-            total_weight += weight;
-            spine.push(ManifestSpineItem { href: sp.href, title: sp.title, weight });
+/// Deduplicated TOC flattener yielding `(base_href_without_fragment, first_seen_title)` in reading order.
+pub fn flatten_toc(items: &[TocItem], out: &mut Vec<(String, String)>) {
+    for item in items {
+        let base = item.href.split('#').next().unwrap_or(&item.href).trim().to_string();
+        if !base.is_empty() && !out.iter().any(|(h, _)| h == &base) {
+            out.push((base, item.title.clone()));
         }
-        let print_page_total = self
-            .find_manifest_item(|item| has_token(item.attribute("properties").unwrap_or(""), "nav"))
-            .and_then(|(nav_href, _)| self.read_entry(&nav_href).ok())
-            .and_then(|nav_html| render::parse_nav_print_page_total(&nav_html));
-        Ok(BookManifest { toc: inspected.toc, spine, total_weight, print_page_total })
+        flatten_toc(&item.children, out);
     }
+}
 
-    pub fn read_chapter_content(&mut self, book_id: &str, raw_href: &str) -> EpubResult<ChapterContent> {
-        let target_href = normalize_rel_href(raw_href);
-        let spine = self.inspect("", false)?.spine;
-        let section_index = spine
-            .iter()
-            .position(|sp| sp.href == target_href)
-            .ok_or_else(|| EpubError::MissingEntry(format!("章节不存在: {target_href}")))?;
-        let raw_html = self.read_entry(&target_href)?;
-        Ok(ChapterContent {
-            section_index,
-            section_count: spine.len(),
-            title: spine[section_index].title.clone(),
-            prev_href: section_index.checked_sub(1).map(|i| spine[i].href.clone()),
-            next_href: spine.get(section_index + 1).map(|s| s.href.clone()),
-            body: render::sanitize_and_annotate_chapter(&raw_html, book_id, &target_href),
-            spine_href: target_href,
+// ============================================================================
+// `rbook`-Backed EPUB Operations
+// ============================================================================
+
+/// Extracts standard EPUB 2/3 metadata, spine chapter count, and cover image on upload.
+pub fn read_metadata(bytes: axum::body::Bytes, fallback_filename: &str) -> EpubResult<EpubMetadata> {
+    let epub = Epub::options().skip_toc(true).read(Cursor::new(bytes))?;
+    let md = epub.metadata();
+
+    let mut title = md.title().map(|t| t.value().trim().to_string()).unwrap_or_default();
+    if title.is_empty() {
+        title = fallback_filename.trim_end_matches(".epub").trim_end_matches(".EPUB").trim().into();
+        if title.is_empty() { title = "Untitled Book".into(); }
+    }
+    let authors = md.creators().map(|c| c.value().trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+    let language = md.language().map(|l| l.value().trim().to_string()).unwrap_or_default();
+    let publisher = md.publishers().next().map(|p| p.value().trim().to_string()).unwrap_or_default();
+    let description = md.description().map(|d| strip_html_tags(d.value())).unwrap_or_default();
+    let isbn = md
+        .identifiers()
+        .find_map(|id| {
+            let val = id.value().trim();
+            if val.to_ascii_lowercase().starts_with("urn:isbn:") {
+                return Some(val[9..].trim().to_string()).filter(|s| !s.is_empty());
+            }
+            (id.scheme().is_some_and(|s| s.code().eq_ignore_ascii_case("isbn")) && !val.is_empty()).then(|| val.to_string())
         })
-    }
+        .unwrap_or_default();
 
-    pub fn read_asset(&mut self, raw_asset_path: &str) -> EpubResult<(Vec<u8>, String)> {
-        let trimmed = raw_asset_path.trim().trim_start_matches('/');
-        let norm = normalize_rel_href(trimmed);
-        if norm.is_empty() || trimmed.contains(['\0', '\\']) || trimmed.split('/').any(|seg| seg == "..") {
-            return Err(EpubError::ForbiddenAsset(raw_asset_path.into()));
-        }
-
-        let mime = self
-            .find_manifest_item(|item| item.attribute("href").is_some_and(|h| normalize_rel_href(h) == norm))
-            .map(|(_, media_type)| media_type)
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| mime_guess::from_path(&norm).first_or_octet_stream().essence_str().to_string());
-        if !is_safe_asset_mime(&mime) {
-            return Err(EpubError::ForbiddenAsset(format!("{norm} ({mime})")));
-        }
-        let bytes = read_zip_bytes(&mut self.zip, &join_zip_path(&self.opf_dir, &norm))?;
-        Ok((bytes, mime))
-    }
-
-    /// First OPF manifest `<item>` matching `pred`, as (normalized href, media-type).
-    fn find_manifest_item(&self, pred: impl Fn(roxmltree::Node<'_, '_>) -> bool) -> Option<(String, String)> {
-        let doc = roxmltree::Document::parse(&self.opf_xml).ok()?;
-        let item = doc
-            .descendants()
-            .find(|n| n.has_tag_name("manifest"))?
-            .children()
-            .find(|n| n.is_element() && n.has_tag_name("item") && pred(*n))?;
-        Some((normalize_rel_href(item.attribute("href")?), item.attribute("media-type").unwrap_or("").into()))
-    }
-
-    pub fn inspect(&mut self, fallback_filename: &str, read_cover: bool) -> EpubResult<InspectedEpub> {
-        let doc = roxmltree::Document::parse(&self.opf_xml)
-            .map_err(|e| EpubError::InvalidXml(format!("OPF: {e}")))?;
-
-        let (mut title, mut authors, mut language, mut description, mut publisher, mut isbn) =
-            (String::new(), Vec::new(), String::new(), String::new(), String::new(), String::new());
-        let mut meta_cover_id: Option<String> = None;
-
-        if let Some(meta) = doc.descendants().find(|n| n.has_tag_name("metadata")) {
-            for child in meta.children().filter(|n| n.is_element()) {
-                let text = child.text().unwrap_or("").trim();
-                match child.tag_name().name() {
-                    "title" if title.is_empty() && !text.is_empty() => title = text.into(),
-                    "creator" if !text.is_empty() => authors.push(text.to_string()),
-                    "language" if language.is_empty() && !text.is_empty() => language = text.into(),
-                    "description" if description.is_empty() && !text.is_empty() => description = strip_html_tags(text),
-                    "publisher" if publisher.is_empty() && !text.is_empty() => publisher = text.into(),
-                    "identifier" if isbn.is_empty() && !text.is_empty() => {
-                        let is_isbn = child.attributes().any(|a| {
-                            a.name().eq_ignore_ascii_case("scheme") && a.value().eq_ignore_ascii_case("isbn")
-                        }) || text.to_ascii_lowercase().starts_with("urn:isbn:")
-                            || looks_like_isbn(text);
-                        if is_isbn {
-                            isbn = text.trim_start_matches("urn:isbn:").trim_start_matches("URN:ISBN:").trim().into();
-                        }
-                    }
-                    "meta" if child.attribute("name") == Some("cover") => {
-                        meta_cover_id = child.attribute("content").map(str::to_string);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if title.is_empty() {
-            title = fallback_filename.trim_end_matches(".epub").trim_end_matches(".EPUB").into();
-            if title.is_empty() { title = "Untitled Book".into(); }
-        }
-
-        #[derive(Clone)]
-        struct MItem { id: String, href: String, full_path: String, media_type: String, properties: String }
-        let mut manifest = HashMap::new();
-        let (mut nav_item, mut ncx_item, mut cover_item) = (None, None, None);
-
-        if let Some(mnode) = doc.descendants().find(|n| n.has_tag_name("manifest")) {
-            for item in mnode.children().filter(|n| n.is_element() && n.has_tag_name("item")) {
-                let (Some(id), Some(raw_href)) = (item.attribute("id"), item.attribute("href")) else { continue };
-                let href = normalize_rel_href(raw_href);
-                let mi = MItem {
-                    id: id.into(),
-                    full_path: join_zip_path(&self.opf_dir, &href),
-                    href,
-                    media_type: item.attribute("media-type").unwrap_or("").to_string(),
-                    properties: item.attribute("properties").unwrap_or("").to_string(),
-                };
-                if has_token(&mi.properties, "nav") { nav_item = Some(mi.clone()); }
-                if mi.media_type == "application/x-dtbncx+xml" { ncx_item = Some(mi.clone()); }
-                if has_token(&mi.properties, "cover-image") { cover_item = Some(mi.clone()); }
-                manifest.insert(id.to_string(), mi);
-            }
-        }
-
-        if cover_item.is_none() {
-            cover_item = meta_cover_id
-                .as_deref()
-                .and_then(|cid| manifest.get(cid))
-                .filter(|m| m.media_type.starts_with("image/"))
-                .cloned()
-                .or_else(|| {
-                    manifest.values().find(|m| {
-                        m.media_type.starts_with("image/")
-                            && (m.id.to_ascii_lowercase().contains("cover") || m.href.to_ascii_lowercase().contains("cover"))
-                    }).cloned()
-                });
-        }
-
-        let mut toc = nav_item
-            .as_ref()
-            .and_then(|n| read_zip_string(&mut self.zip, &n.full_path).ok().map(|h| parse_nav_toc(&h, &dir_prefix(&n.href))))
-            .unwrap_or_default();
-        if toc.is_empty()
-            && let Some(ncx) = &ncx_item
-            && let Ok(xml) = read_zip_string(&mut self.zip, &ncx.full_path)
-        {
-            toc = parse_ncx_toc(&xml, &dir_prefix(&ncx.href));
-        }
-
-        let mut title_by_href = HashMap::new();
-        collect_toc_titles(&toc, &mut title_by_href);
-
-        let mut spine = Vec::new();
-        if let Some(snode) = doc.descendants().find(|n| n.has_tag_name("spine")) {
-            for (idx, itemref) in snode.children().filter(|n| n.is_element() && n.has_tag_name("itemref")).enumerate() {
-                if let Some(mi) = itemref.attribute("idref").and_then(|id| manifest.get(id)) {
-                    let ch_title = title_by_href.get(&mi.href).cloned().unwrap_or_else(|| format!("Section {}", idx + 1));
-                    spine.push(SpineItem { href: mi.href.clone(), title: ch_title, properties: mi.properties.clone() });
-                }
-            }
-        }
-        if toc.is_empty() {
-            toc = spine.iter().map(|s| TocItem { title: s.title.clone(), href: s.href.clone(), children: vec![] }).collect();
-        }
-
-        let cover = if read_cover {
-            cover_item.and_then(|ci| {
-                read_zip_bytes(&mut self.zip, &ci.full_path).ok().map(|bytes| {
-                    let ext = match ci.media_type.as_str() {
-                        "image/png" => "png",
-                        "image/webp" => "webp",
-                        "image/gif" => "gif",
-                        "image/svg+xml" => "svg",
-                        _ => "jpg",
-                    };
-                    CoverImage { bytes, ext: ext.into() }
-                })
-            })
-        } else {
-            None
-        };
-
-        Ok(InspectedEpub {
-            title,
-            authors: authors.join(", "),
-            language,
-            description,
-            publisher,
-            isbn,
-            toc,
-            spine,
-            cover,
+    let cover = epub.manifest().cover_image().and_then(|ci| {
+        ci.read_bytes().ok().map(|bytes| {
+            let ext = match ci.media_type() {
+                "image/png" => "png",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                "image/svg+xml" => "svg",
+                _ => "jpg",
+            };
+            CoverImage { bytes, ext: ext.into() }
         })
+    });
+
+    Ok(EpubMetadata {
+        title,
+        authors,
+        language,
+        description,
+        publisher,
+        isbn,
+        chapter_count: epub.spine().len() as i32,
+        cover,
+    })
+}
+
+/// Builds reader TOC, spine weights, and print page count via `rbook`.
+pub fn read_manifest(path: &Path) -> EpubResult<BookManifest> {
+    let epub = Epub::options().skip_metadata(true).open(path)?;
+    let pkg_dir = epub.package().directory().decode().into_owned();
+    let (mut toc, title_by_href) = extract_toc_and_titles(&epub, &pkg_dir);
+
+    let mut spine = Vec::with_capacity(epub.spine().len());
+    let mut total_weight = 0u64;
+    for (idx, sp) in epub.spine().iter().enumerate() {
+        let Some(me) = sp.manifest_entry() else { continue };
+        let href = pkg_rel_href(&pkg_dir, me.href());
+        let title = title_by_href.get(&href).cloned().unwrap_or_else(|| format!("Section {}", idx + 1));
+        let weight = me.copy_bytes(&mut io::sink()).unwrap_or(1).max(1);
+        total_weight += weight;
+        spine.push(ManifestSpineItem { href, title, weight });
+    }
+    if toc.is_empty() {
+        toc = spine.iter().map(|s| TocItem { title: s.title.clone(), href: s.href.clone(), children: vec![] }).collect();
     }
 
-    pub fn preflight(&mut self, inspected: &InspectedEpub, target_lang: &str) -> TranslationPreflight {
-        let guide_skips = parse_opf_guide_skips(&self.opf_xml);
-        let mut chapters = Vec::with_capacity(inspected.spine.len());
-        let mut lang_sample = String::new();
-        let (mut total_blocks, mut translatable_chars) = (0, 0);
+    let print_page_total = epub
+        .toc()
+        .page_list()
+        .and_then(|root| root.flatten().filter_map(|e| render::normalize_print_page_label(&normalize_whitespace(e.label()))).last());
 
-        for sp in &inspected.spine {
-            let html_str = self.read_entry(&sp.href).unwrap_or_default();
-            let blocks = extract_blocks_from_html(&html_str);
-            let skip_reason = detect_skip_reason(sp, &html_str, &guide_skips, blocks.len());
+    Ok(BookManifest { toc, spine, total_weight, print_page_total })
+}
 
-            if skip_reason.is_none() {
-                total_blocks += blocks.len();
-                translatable_chars += blocks.iter().map(|b| b.text.chars().count()).sum::<usize>();
-                for b in &blocks {
-                    if lang_sample.len() >= 8000 { break; }
+/// Scans all chapters for translation block hashes, non-body page skips, body language, and token count.
+pub fn preflight(path: &Path) -> EpubResult<BookPreflight> {
+    let epub = Epub::options().retain_variants(true).open(path)?;
+    let pkg_dir = epub.package().directory().decode().into_owned();
+    let opf_lang = epub.metadata().language().map(|l| l.value().trim().to_string()).unwrap_or_default();
+    let (_, title_by_href) = extract_toc_and_titles(&epub, &pkg_dir);
+    let guide_skips = collect_guide_skips(&epub, &pkg_dir);
+
+    let mut chapters = Vec::with_capacity(epub.spine().len());
+    let mut lang_sample = String::new();
+    let mut base_tokens = 0usize;
+
+    for (idx, sp) in epub.spine().iter().enumerate() {
+        let Some(me) = sp.manifest_entry() else { continue };
+        let href = pkg_rel_href(&pkg_dir, me.href());
+        let title = title_by_href.get(&href).cloned().unwrap_or_else(|| format!("Section {}", idx + 1));
+        let is_nav = me.properties().has_property("nav");
+        let html_str = me.read_str().unwrap_or_default();
+        let blocks = extract_blocks_from_html(&html_str);
+        let skip_reason = detect_skip_reason(&href, &title, is_nav, &html_str, &guide_skips, blocks.len());
+
+        if skip_reason.is_none() {
+            for b in &blocks {
+                base_tokens += estimate_tokens(&b.text);
+                if lang_sample.len() < 8000 {
                     lang_sample.push_str(&b.text);
                     lang_sample.push('\n');
                 }
             }
-
-            chapters.push(PreflightChapter {
-                spine_href: sp.href.clone(),
-                title: sp.title.clone(),
-                auto_skip: skip_reason.is_some(),
-                skip_reason,
-                block_hashes: blocks.into_iter().map(|b| b.source_hash).collect(),
-            });
         }
+        chapters.push(PreflightChapter {
+            spine_href: href,
+            title,
+            auto_skip: skip_reason.is_some(),
+            skip_reason,
+            block_hashes: blocks.into_iter().map(|b| b.source_hash).collect(),
+        });
+    }
 
-        let (detected_language, detected_language_label) = detect_body_language(&lang_sample, &inspected.language);
-        let target_base = target_lang.split('-').next().unwrap_or("zh").to_ascii_lowercase();
-        let same_language = detected_language == target_base;
-        // Midpoint of the 2.3x–3.4x prompt+completion overhead over ~4 chars per token.
-        let estimated_tokens = if same_language || total_blocks == 0 {
-            0
-        } else {
-            ((translatable_chars / 4).max(200) as f64 * 2.85) as usize
-        };
+    let (detected_language, detected_language_label) = detect_body_language(&lang_sample, &opf_lang);
+    Ok(BookPreflight { detected_language, detected_language_label, base_tokens, chapters })
+}
 
-        TranslationPreflight { detected_language, detected_language_label, same_language, estimated_tokens, chapters }
+/// Reads and sanitizes a single chapter using pre-resolved manifest spine metadata (skips OPF metadata/manifest/spine/toc).
+pub fn read_chapter(path: &Path, spine: &[ManifestSpineItem], book_id: &str, raw_href: &str) -> EpubResult<ChapterContent> {
+    let target_href = normalize_rel_href(raw_href);
+    let section_index = spine
+        .iter()
+        .position(|sp| sp.href == target_href)
+        .ok_or_else(|| EpubError::MissingEntry(format!("章节不存在: {target_href}")))?;
+    let epub = Epub::options().skip_metadata(true).skip_manifest(true).skip_spine(true).skip_toc(true).open(path)?;
+    let raw_html = epub.read_resource_str(&target_href)?;
+    Ok(ChapterContent {
+        section_index,
+        section_count: spine.len(),
+        title: spine[section_index].title.clone(),
+        prev_href: section_index.checked_sub(1).map(|i| spine[i].href.clone()),
+        next_href: spine.get(section_index + 1).map(|s| s.href.clone()),
+        body: render::sanitize_and_annotate_chapter(&raw_html, book_id, &target_href),
+        spine_href: target_href,
+    })
+}
+
+/// Extracts deterministic `TranslatableBlock`s for a single chapter (skips OPF metadata/manifest/spine/toc).
+pub fn read_chapter_blocks(path: &Path, spine_href: &str) -> EpubResult<Vec<TranslatableBlock>> {
+    let target_href = normalize_rel_href(spine_href);
+    let epub = Epub::options().skip_metadata(true).skip_manifest(true).skip_spine(true).skip_toc(true).open(path)?;
+    Ok(extract_blocks_from_html(&epub.read_resource_str(&target_href)?))
+}
+
+/// Reads a static media/font asset inside the EPUB package directory with strict path and MIME allowlisting.
+pub fn read_asset(path: &Path, raw_asset_path: &str) -> EpubResult<(Vec<u8>, String)> {
+    let trimmed = raw_asset_path.trim().trim_start_matches('/');
+    let decoded = percent_decode_str(trimmed).decode_utf8_lossy();
+    let norm = normalize_rel_href(trimmed);
+    if norm.is_empty() || decoded.contains(['\0', '\\']) || decoded.split('/').any(|seg| seg == "..") {
+        return Err(EpubError::ForbiddenAsset(raw_asset_path.into()));
+    }
+
+    let epub = Epub::options().skip_metadata(true).skip_spine(true).skip_toc(true).open(path)?;
+    let pkg_dir = epub.package().directory().decode();
+    let abs_href = if pkg_dir == "/" { format!("/{norm}") } else { format!("{pkg_dir}/{norm}") };
+    let mime = epub
+        .manifest()
+        .iter()
+        .find(|m| m.href().path().decode() == abs_href)
+        .map(|m| m.media_type().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| mime_guess::from_path(&norm).first_or_octet_stream().essence_str().to_string());
+    if !render::is_safe_asset_mime(&mime) {
+        return Err(EpubError::ForbiddenAsset(format!("{norm} ({mime})")));
+    }
+    let bytes = epub.read_resource_bytes(&abs_href)?;
+    Ok((bytes, mime))
+}
+
+fn pkg_rel_href(pkg_dir: &str, href: Href<'_>) -> String {
+    let decoded = href.path().decode();
+    let rel = if pkg_dir == "/" {
+        decoded.trim_start_matches('/')
+    } else {
+        decoded
+            .strip_prefix(pkg_dir)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or_else(|| decoded.trim_start_matches('/'))
+    };
+    match href.fragment().filter(|f| !f.is_empty()) {
+        Some(f) => format!("{rel}#{f}"),
+        None => rel.to_string(),
     }
 }
 
-fn has_token(value: &str, token: &str) -> bool {
-    value.split_whitespace().any(|t| t == token)
+fn convert_toc_entries(parent: EpubTocEntry<'_>, pkg_dir: &str) -> Vec<TocItem> {
+    parent
+        .iter()
+        .filter_map(|entry| {
+            let title = normalize_whitespace(entry.label());
+            if title.is_empty() { return None; }
+            let href = entry.href().map(|h| pkg_rel_href(pkg_dir, h)).unwrap_or_default();
+            let children = convert_toc_entries(entry, pkg_dir);
+            Some(TocItem { title, href, children })
+        })
+        .collect()
 }
 
-/// True if a `type`/`*:type` (e.g. `epub:type`) attribute carries one of `types`,
-/// or a `role` attribute carries one of `roles`.
+fn extract_toc_and_titles(epub: &Epub, pkg_dir: &str) -> (Vec<TocItem>, HashMap<String, String>) {
+    let toc = epub.toc().contents().map(|root| convert_toc_entries(root, pkg_dir)).unwrap_or_default();
+    let mut flat = Vec::new();
+    flatten_toc(&toc, &mut flat);
+    (toc, flat.into_iter().collect())
+}
+
+fn collect_guide_skips(epub: &Epub, pkg_dir: &str) -> HashMap<String, String> {
+    const SKIP_TYPES: [&str; 9] = ["cover", "title-page", "titlepage", "copyright-page", "toc", "loi", "lot", "colophon", "index"];
+    let mut map = HashMap::new();
+    for ver in [EpubVersion::EPUB2, EpubVersion::EPUB3] {
+        if let Some(root) = epub.toc().by_kind_version(TocEntryKind::Landmarks, ver) {
+            for entry in root.flatten() {
+                if let (Some(kind), Some(href)) = (entry.kind_raw(), entry.href()) {
+                    let kl = kind.to_ascii_lowercase();
+                    if SKIP_TYPES.contains(&kl.as_str()) {
+                        map.entry(pkg_rel_href(pkg_dir, href.path())).or_insert_with(|| format!("非正文页 ({kl})"));
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+// ============================================================================
+// HTML5 Leaf-Block Extraction & Preflight Classifiers
+// ============================================================================
+
 pub(super) fn has_semantic(el: &ElementRef<'_>, types: &[&str], roles: &[&str]) -> bool {
     el.value().attrs().any(|(k, v)| {
         let k = k.to_ascii_lowercase();
-        let wanted = if k == "role" {
-            roles
-        } else if k == "type" || k.ends_with(":type") {
-            types
-        } else {
-            return false;
-        };
+        let wanted = if k == "role" { roles } else if k == "type" || k.ends_with(":type") { types } else { return false };
         v.split_whitespace().any(|t| wanted.contains(&t))
     })
 }
@@ -423,13 +422,9 @@ pub(super) fn is_pagebreak_element(el: &ElementRef<'_>) -> bool {
 }
 
 pub(super) fn is_hidden_element(el: &ElementRef<'_>) -> bool {
-    el.value().attrs().any(|(k, v)| {
-        k.eq_ignore_ascii_case("hidden")
-            && !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "until-found")
-    })
+    el.value().attrs().any(|(k, v)| k.eq_ignore_ascii_case("hidden") && !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "until-found"))
 }
 
-/// Subtrees the renderer drops entirely (never shown to readers).
 #[rustfmt::skip]
 pub(super) fn is_dropped_subtree_tag(tag: &str) -> bool {
     matches!(
@@ -440,7 +435,6 @@ pub(super) fn is_dropped_subtree_tag(tag: &str) -> bool {
     )
 }
 
-/// Subtrees that never contribute translatable blocks or block text.
 pub(super) fn is_excluded_element(el: &ElementRef<'_>) -> bool {
     let tag = el.value().name();
     is_dropped_subtree_tag(tag)
@@ -451,16 +445,11 @@ pub(super) fn is_excluded_element(el: &ElementRef<'_>) -> bool {
 }
 
 fn is_candidate_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "figcaption" | "dt" | "dd" | "td" | "th"
-    )
+    matches!(tag, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "figcaption" | "dt" | "dd" | "td" | "th")
 }
 
 fn has_candidate_descendant(el: ElementRef<'_>) -> bool {
-    el.children().filter_map(ElementRef::wrap).any(|c| {
-        !is_excluded_element(&c) && (is_candidate_block_tag(c.value().name()) || has_candidate_descendant(c))
-    })
+    el.children().filter_map(ElementRef::wrap).any(|c| !is_excluded_element(&c) && (is_candidate_block_tag(c.value().name()) || has_candidate_descendant(c)))
 }
 
 fn collect_element_text(el: ElementRef<'_>, out: &mut String) {
@@ -477,13 +466,10 @@ fn collect_element_text(el: ElementRef<'_>, out: &mut String) {
     }
 }
 
-/// The chapter subtree both extraction and rendering start from.
 pub(super) fn chapter_root(doc: &Html) -> ElementRef<'_> {
     doc.select(&Selector::parse("body").unwrap()).next().unwrap_or_else(|| doc.root_element())
 }
 
-/// Single source of truth for leaf-block detection: translation (via `extract_blocks_from_html`)
-/// and the reader's `data-lecto-block` annotation both consume this list, so indices always agree.
 pub(super) fn collect_blocks(root: ElementRef<'_>) -> Vec<(ElementRef<'_>, TranslatableBlock)> {
     fn walk<'a>(el: ElementRef<'a>, out: &mut Vec<(ElementRef<'a>, TranslatableBlock)>) {
         if is_excluded_element(&el) { return; }
@@ -498,16 +484,13 @@ pub(super) fn collect_blocks(root: ElementRef<'_>) -> Vec<(ElementRef<'_>, Trans
             }
             return;
         }
-        for child in el.children().filter_map(ElementRef::wrap) {
-            walk(child, out);
-        }
+        for child in el.children().filter_map(ElementRef::wrap) { walk(child, out); }
     }
     let mut out = Vec::new();
     walk(root, &mut out);
     out
 }
 
-/// Deterministic leaf-block extraction using html5ever (`scraper`).
 pub fn extract_blocks_from_html(html_str: &str) -> Vec<TranslatableBlock> {
     let doc = Html::parse_document(html_str);
     collect_blocks(chapter_root(&doc)).into_iter().map(|(_, b)| b).collect()
@@ -549,134 +532,40 @@ fn detect_body_language(sample: &str, opf_lang: &str) -> (String, String) {
 }
 
 fn detect_skip_reason(
-    sp: &SpineItem,
+    href: &str,
+    title: &str,
+    is_nav: bool,
     html_str: &str,
     guide_skips: &HashMap<String, String>,
     block_count: usize,
 ) -> Option<String> {
-    if has_token(&sp.properties, "nav") {
+    const SKIP_KINDS: [(&str, &str, &str); 6] = [
+        ("cover", "cover", "封面页"),
+        ("titlepage", "titlepage", "扉页"),
+        ("copyright", "copyright-page", "版权页"),
+        ("colophon", "colophon", "版权/版本页"),
+        ("toc", "toc", "目录页"),
+        ("index", "index", "索引页"),
+    ];
+    if is_nav {
         return Some("导航目录页 (nav)".into());
     }
-    if let Some(reason) = guide_skips.get(&sp.href) {
+    if let Some(reason) = guide_skips.get(href) {
         return Some(reason.clone());
     }
-    let (lh, lt) = (sp.href.to_ascii_lowercase(), sp.title.to_ascii_lowercase());
-    for (kw, label) in [
-        ("cover", "封面页"), ("titlepage", "扉页"), ("copyright", "版权页"),
-        ("colophon", "版权/版本页"), ("toc", "目录页"), ("index", "索引页"),
-    ] {
-        if lh.contains(kw) || lt == kw { return Some(label.into()); }
-    }
-    let head: String = html_str.chars().take(1200).collect::<String>().to_ascii_lowercase();
-    for (et, label) in [
-        ("cover", "封面页 (epub:type)"), ("titlepage", "扉页 (epub:type)"),
-        ("copyright-page", "版权页 (epub:type)"), ("toc", "目录页 (epub:type)"),
-        ("colophon", "版本页 (epub:type)"), ("index", "索引页 (epub:type)"),
-    ] {
-        if head.contains(&format!("epub:type=\"{et}\"")) || head.contains(&format!("epub:type='{et}'")) {
+    let (lh, lt) = (href.to_ascii_lowercase(), title.to_ascii_lowercase());
+    for (kw, _, label) in SKIP_KINDS {
+        if lh.contains(kw) || lt == kw {
             return Some(label.into());
         }
     }
+    let head = html_str.chars().take(1200).collect::<String>().to_ascii_lowercase();
+    for (_, et, label) in SKIP_KINDS {
+        if head.contains(&format!("epub:type=\"{et}\"")) || head.contains(&format!("epub:type='{et}'")) {
+            return Some(format!("{label} (epub:type)"));
+        }
+    }
     (block_count == 0).then(|| "无正文文本（纯图片/空白页）".into())
-}
-
-fn parse_opf_guide_skips(opf_xml: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(doc) = roxmltree::Document::parse(opf_xml) else { return map };
-    let skip_types: HashSet<&str> = ["cover", "title-page", "copyright-page", "toc", "loi", "lot", "colophon", "index"].into();
-    if let Some(guide) = doc.descendants().find(|n| n.has_tag_name("guide")) {
-        for r in guide.children().filter(|n| n.is_element() && n.has_tag_name("reference")) {
-            if let (Some(t), Some(href)) = (r.attribute("type"), r.attribute("href")) {
-                let tl = t.to_ascii_lowercase();
-                if skip_types.contains(tl.as_str()) {
-                    map.insert(normalize_rel_href(href), format!("非正文页 ({tl})"));
-                }
-            }
-        }
-    }
-    map
-}
-
-fn parse_nav_toc(nav_html: &str, nav_dir: &str) -> Vec<TocItem> {
-    let doc = Html::parse_document(nav_html);
-    let nav_sel = Selector::parse("nav").unwrap();
-    let ol_sel = Selector::parse("ol").unwrap();
-    let Some(root_ol) = doc
-        .select(&nav_sel)
-        .find(|n| has_semantic(n, &["toc"], &["doc-toc"]))
-        .or_else(|| doc.select(&nav_sel).next())
-        .and_then(|nav| nav.select(&ol_sel).next())
-    else {
-        return Vec::new();
-    };
-
-    fn parse_ol(ol: ElementRef<'_>, nav_dir: &str) -> Vec<TocItem> {
-        let mut items = Vec::new();
-        for li in ol.children().filter_map(ElementRef::wrap).filter(|e| e.value().name() == "li") {
-            let (mut label, mut href, mut children) = (String::new(), String::new(), Vec::new());
-            for el in li.children().filter_map(ElementRef::wrap) {
-                match el.value().name() {
-                    "a" => {
-                        label = normalize_whitespace(&el.text().collect::<String>());
-                        if let Some(h) = el.value().attr("href") { href = join_rel_href(nav_dir, h); }
-                    }
-                    "span" if label.is_empty() => label = normalize_whitespace(&el.text().collect::<String>()),
-                    "ol" => children = parse_ol(el, nav_dir),
-                    _ => {}
-                }
-            }
-            if !label.is_empty() { items.push(TocItem { title: label, href, children }); }
-        }
-        items
-    }
-    parse_ol(root_ol, nav_dir)
-}
-
-fn parse_ncx_toc(ncx_xml: &str, ncx_dir: &str) -> Vec<TocItem> {
-    let Ok(doc) = roxmltree::Document::parse(ncx_xml) else { return Vec::new() };
-    let Some(nav_map) = doc.descendants().find(|n| n.has_tag_name("navMap")) else { return Vec::new() };
-
-    fn parse_points(parent: roxmltree::Node<'_, '_>, ncx_dir: &str) -> Vec<TocItem> {
-        parent
-            .children()
-            .filter(|n| n.is_element() && n.has_tag_name("navPoint"))
-            .filter_map(|pt| {
-                let title = pt
-                    .children().find(|n| n.has_tag_name("navLabel"))
-                    .and_then(|nl| nl.children().find(|n| n.has_tag_name("text")))
-                    .and_then(|t| t.text())
-                    .map(normalize_whitespace)
-                    .unwrap_or_default();
-                let href = pt
-                    .children().find(|n| n.has_tag_name("content"))
-                    .and_then(|c| c.attribute("src"))
-                    .map(|s| join_rel_href(ncx_dir, s))
-                    .unwrap_or_default();
-                let children = parse_points(pt, ncx_dir);
-                (!title.is_empty()).then_some(TocItem { title, href, children })
-            })
-            .collect()
-    }
-    parse_points(nav_map, ncx_dir)
-}
-
-fn collect_toc_titles(items: &[TocItem], map: &mut HashMap<String, String>) {
-    for item in items {
-        let base = item.href.split('#').next().unwrap_or(&item.href).to_string();
-        if !base.is_empty() { map.entry(base).or_insert_with(|| item.title.clone()); }
-        collect_toc_titles(&item.children, map);
-    }
-}
-
-fn read_zip_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> EpubResult<Vec<u8>> {
-    let mut entry = archive.by_name(path).map_err(|_| EpubError::MissingEntry(path.into()))?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_zip_string<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> EpubResult<String> {
-    Ok(String::from_utf8_lossy(&read_zip_bytes(archive, path)?).into_owned())
 }
 
 pub(super) fn dir_prefix(path: &str) -> String {
@@ -698,10 +587,6 @@ pub(super) fn join_rel_href(base_dir: &str, raw: &str) -> String {
     }
 }
 
-fn join_zip_path(opf_dir: &str, rel_href: &str) -> String {
-    normalize_path_segments(&format!("{opf_dir}{rel_href}"))
-}
-
 fn normalize_path_segments(path: &str) -> String {
     let mut stack = Vec::new();
     for seg in path.split('/') {
@@ -716,11 +601,6 @@ fn normalize_path_segments(path: &str) -> String {
 
 fn strip_html_tags(s: &str) -> String {
     normalize_whitespace(&Html::parse_fragment(s).root_element().text().collect::<String>())
-}
-
-fn looks_like_isbn(s: &str) -> bool {
-    let n = s.chars().filter(|c| c.is_ascii_digit() || matches!(c, 'X' | 'x')).count();
-    n == 10 || n == 13
 }
 
 #[cfg(test)]
@@ -750,5 +630,13 @@ mod tests {
         assert_eq!(blocks[3].text, "First item");
         assert_eq!(blocks[4].text, "Second item");
         assert_eq!(blocks[0].source_hash.len(), 16);
+    }
+
+    #[test]
+    fn estimate_tokens_weights_ascii_and_cjk_differently() {
+        let en_tokens = estimate_tokens("The wind from Solis Basin reminded Mira of Master Vaelen's warning.");
+        assert!((15..=20).contains(&en_tokens));
+        let zh = "来自索利斯盆地的风让米拉想起了瓦伦大师的警告。";
+        assert_eq!(estimate_tokens(zh), zh.chars().count());
     }
 }

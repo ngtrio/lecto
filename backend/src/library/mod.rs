@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
@@ -9,20 +9,22 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use uuid::Uuid;
 
 use crate::auth::{AdminUser, AuthUser, OkResponse};
 use crate::db::{ensure_book_exists, DbPool};
-use crate::epub::{compute_sha256, EpubArchive, TocItem};
+use crate::epub::{self, compute_sha256, TocItem};
 use crate::error::{AppError, AppResult};
+use crate::llm::resolve_target_lang;
 use crate::state::AppState;
-use crate::storage::{BlobKind, StorageError};
-use crate::translation::{load_active_translation_jobs_map, BookTranslationProgressDto};
+use crate::storage::{epub_file_name, BookRef, BookTranslationDoc, OpfSidecar};
+use crate::translation::BookTranslationProgressDto;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct BookRow {
     pub id: String,
-    pub sha256: String,
+    pub storage_dir: String,
+    pub epub_filename: String,
+    pub cover_filename: Option<String>,
     pub original_filename: String,
     pub file_size: i64,
     pub title: String,
@@ -31,10 +33,33 @@ pub struct BookRow {
     pub description: String,
     pub publisher: String,
     pub isbn: String,
-    pub cover_hash: Option<String>,
-    pub toc_json: String,
     pub chapter_count: i32,
     pub created_at: DateTime<Utc>,
+}
+
+impl BookRow {
+    pub fn as_ref(&self) -> BookRef<'_> {
+        BookRef {
+            id: &self.id,
+            storage_dir: &self.storage_dir,
+            epub_filename: &self.epub_filename,
+            cover_filename: self.cover_filename.as_deref(),
+        }
+    }
+
+    pub fn opf_sidecar(&self) -> OpfSidecar<'_> {
+        OpfSidecar {
+            id: &self.id,
+            title: &self.title,
+            authors: &self.authors,
+            language: &self.language,
+            description: &self.description,
+            publisher: &self.publisher,
+            isbn: &self.isbn,
+            created_at: self.created_at,
+            cover_filename: self.cover_filename.as_deref(),
+        }
+    }
 }
 
 pub async fn load_book(db: &DbPool, id: &str) -> AppResult<BookRow> {
@@ -53,20 +78,13 @@ pub struct ReadingStateDto {
     pub progression: f64,
     pub total_progression: f64,
     pub bilingual_mode: String,
-    #[serde(skip)]
-    pub last_read_at: Option<DateTime<Utc>>,
 }
 
 impl Default for ReadingStateDto {
     fn default() -> Self {
         Self {
-            status: "unread".into(),
-            anchor: None,
-            spine_href: None,
-            progression: 0.0,
-            total_progression: 0.0,
-            bilingual_mode: "original".into(),
-            last_read_at: None,
+            status: "unread".into(), anchor: None, spine_href: None,
+            progression: 0.0, total_progression: 0.0, bilingual_mode: "original".into(),
         }
     }
 }
@@ -77,20 +95,18 @@ pub struct BookSummaryDto {
     pub title: String,
     pub authors: String,
     pub language: String,
-    pub file_size: i64,
     pub cover_url: Option<String>,
     pub chapter_count: i32,
     pub cached_chapters_count: usize,
     pub active_translation_job: Option<BookTranslationProgressDto>,
     pub state: ReadingStateDto,
-    #[serde(skip)]
-    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BookDetailDto {
     #[serde(flatten)]
     pub summary: BookSummaryDto,
+    pub file_size: i64,
     pub original_filename: String,
     pub description: String,
     pub publisher: String,
@@ -126,8 +142,8 @@ pub struct ListBooksQuery {
 
 #[derive(Debug, Serialize)]
 pub struct UploadedBookResult {
+    pub id: String,
     pub duplicate: bool,
-    pub book: BookSummaryDto,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,92 +171,27 @@ pub struct UpdateReadingStateRequest {
     pub bilingual_mode: Option<String>,
 }
 
-pub fn epub_blob_key(sha256: &str) -> String {
-    format!("{sha256}.epub")
-}
-
-fn make_cover_url(book_id: &str, cover_hash: &Option<String>) -> Option<String> {
-    cover_hash.as_ref().map(|h| format!("/api/v1/books/{book_id}/cover?v={}", &h[..h.len().min(12)]))
-}
-
-fn group_pairs(pairs: Vec<(String, String)>, id_set: &HashSet<&str>) -> HashMap<String, Vec<String>> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for (bid, val) in pairs {
-        if id_set.contains(bid.as_str()) {
-            map.entry(bid).or_default().push(val);
-        }
-    }
-    map
-}
-
 #[derive(FromRow)]
 struct UserBookStateRow {
     book_id: String,
+    last_read_at: Option<DateTime<Utc>>,
     #[sqlx(flatten)]
     state: ReadingStateDto,
 }
 
-async fn hydrate_books(
+fn to_book_summary(
     state: &AppState,
-    user_id: &str,
-    books: Vec<BookRow>,
-) -> AppResult<(Vec<BookSummaryDto>, HashMap<String, Vec<String>>)> {
-    if books.is_empty() {
-        return Ok((Vec::new(), HashMap::new()));
-    }
-    let book_ids: Vec<String> = books.iter().map(|b| b.id.clone()).collect();
-    let id_set: HashSet<&str> = book_ids.iter().map(String::as_str).collect();
-
-    let cached_map = group_pairs(
-        sqlx::query_as("SELECT DISTINCT book_id, spine_href FROM chapter_translations ORDER BY spine_href ASC")
-            .fetch_all(&state.db)
-            .await?,
-        &id_set,
-    );
-
-    let mut jobs_map = load_active_translation_jobs_map(&state.db, &state.translation, &book_ids).await?;
-    let state_rows: Vec<UserBookStateRow> = sqlx::query_as(
-        "SELECT book_id, status, anchor, spine_href, progression, total_progression, bilingual_mode, last_read_at
-         FROM user_book_states WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_all(&state.db)
-    .await?;
-    let mut state_map: HashMap<String, ReadingStateDto> = state_rows.into_iter().map(|r| (r.book_id, r.state)).collect();
-
-    let summaries = books
-        .into_iter()
-        .map(|b| BookSummaryDto {
-            cover_url: make_cover_url(&b.id, &b.cover_hash),
-            cached_chapters_count: cached_map.get(&b.id).map_or(0, Vec::len),
-            active_translation_job: jobs_map.remove(&b.id),
-            state: state_map.remove(&b.id).unwrap_or_default(),
-            id: b.id,
-            title: b.title,
-            authors: b.authors,
-            language: b.language,
-            file_size: b.file_size,
-            chapter_count: b.chapter_count,
-            created_at: b.created_at,
-        })
-        .collect();
-
-    Ok((summaries, cached_map))
-}
-
-async fn build_book_summary(state: &AppState, user_id: &str, book: BookRow) -> AppResult<BookSummaryDto> {
-    let (mut list, _) = hydrate_books(state, user_id, vec![book]).await?;
-    Ok(list.pop().unwrap())
-}
-
-async fn delete_unreferenced_cover(state: &AppState, cover_hash: &str) {
-    let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM books WHERE cover_hash = ?")
-        .bind(cover_hash)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-    if refs == 0 {
-        let _ = state.storage.delete(BlobKind::Cover, cover_hash).await;
+    b: BookRow,
+    doc: &BookTranslationDoc,
+    active_translation_job: Option<BookTranslationProgressDto>,
+    reading_state: ReadingStateDto,
+) -> BookSummaryDto {
+    BookSummaryDto {
+        cover_url: state.storage.cover_url(b.as_ref()),
+        cached_chapters_count: doc.chapters.values().filter(|v| !v.is_empty()).count(),
+        active_translation_job,
+        state: reading_state,
+        id: b.id, title: b.title, authors: b.authors, language: b.language, chapter_count: b.chapter_count,
     }
 }
 
@@ -250,7 +201,7 @@ async fn delete_unreferenced_cover(state: &AppState, cover_hash: &str) {
 
 pub async fn upload_books(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AdminUser(_): AdminUser,
     mut multipart: Multipart,
 ) -> AppResult<Json<UploadBooksResponse>> {
     let mut results = Vec::new();
@@ -260,89 +211,65 @@ pub async fn upload_books(
             return Err(AppError::BadRequest(format!("MVP 仅支持标准 .epub 格式，不支持文件：{filename}")));
         }
         let bytes = field.bytes().await.map_err(|e| AppError::BadRequest(format!("读取文件字节失败: {e}")))?;
-        if bytes.is_empty() {
-            return Err(AppError::BadRequest(format!("文件为空：{filename}")));
-        }
+        if bytes.is_empty() { return Err(AppError::BadRequest(format!("文件为空：{filename}"))); }
 
-        let sha256 = compute_sha256(&bytes);
-        if let Some(existing) = sqlx::query_as::<_, BookRow>("SELECT * FROM books WHERE sha256 = ?")
-            .bind(&sha256)
-            .fetch_optional(&state.db)
-            .await?
-        {
-            results.push(UploadedBookResult { duplicate: true, book: build_book_summary(&state, &admin.id, existing).await? });
+        let id = compute_sha256(&bytes)[..16].to_string();
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?").bind(&id).fetch_optional(&state.db).await?;
+        if exists.is_some() {
+            results.push(UploadedBookResult { id, duplicate: true });
             continue;
         }
 
-        let (inspected, detected_lang) = {
-            let mut archive = EpubArchive::open(&bytes).map_err(|e| AppError::BadRequest(format!("解析 EPUB 失败（{filename}）: {e}")))?;
-            let inspected = archive.inspect(&filename, true).map_err(|e| AppError::BadRequest(format!("解析 EPUB 失败（{filename}）: {e}")))?;
-            let detected = if inspected.language.trim().is_empty() {
-                archive.preflight(&inspected, "zh-CN").detected_language
-            } else {
-                inspected.language.clone()
-            };
-            (inspected, detected)
-        };
+        let meta = epub::read_metadata(bytes.clone(), &filename)
+            .map_err(|e| AppError::BadRequest(format!("解析 EPUB 失败（{filename}）: {e}")))?;
+        let storage_dir = state.storage.allocate_book_dir(&meta.authors, &meta.title);
+        let epub_filename = epub_file_name(&meta.title);
+        let cover_filename = meta.cover.as_ref().map(|c| format!("cover.{}", c.ext));
 
+        let row = BookRow {
+            id,
+            storage_dir,
+            epub_filename,
+            cover_filename,
+            original_filename: filename,
+            file_size: bytes.len() as i64,
+            title: meta.title,
+            authors: meta.authors,
+            language: meta.language,
+            description: meta.description,
+            publisher: meta.publisher,
+            isbn: meta.isbn,
+            chapter_count: meta.chapter_count,
+            created_at: Utc::now(),
+        };
+        let cover_arg = meta.cover.as_ref().zip(row.cover_filename.as_deref()).map(|(cov, cf)| (cf, cov.bytes.as_slice()));
         state
             .storage
-            .put_immutable(BlobKind::Book, &epub_blob_key(&sha256), &bytes)
-            .await
-            .map_err(|e| AppError::internal(format!("保存电子书文件失败: {e}")))?;
-
-        let cover_hash = if let Some(cover) = &inspected.cover {
-            let chash = format!("{}.{}", compute_sha256(&cover.bytes), cover.ext);
-            state.storage.put_immutable(BlobKind::Cover, &chash, &cover.bytes).await.map_err(|e| AppError::internal(format!("保存封面失败: {e}")))?;
-            Some(chash)
-        } else {
-            None
-        };
-
-        let (now, book_id, file_size, chapter_count) = (Utc::now(), Uuid::now_v7().to_string(), bytes.len() as i64, inspected.spine.len() as i32);
-        let toc_json = serde_json::to_string(&inspected.toc).unwrap_or_else(|_| "[]".into());
+            .write_new_book_bundle(&row.storage_dir, &row.opf_sidecar(), &row.epub_filename, &bytes, cover_arg)
+            .await?;
 
         sqlx::query(
-            "INSERT INTO books (id, sha256, original_filename, file_size, title, authors, language, description, publisher, isbn, cover_hash, toc_json, chapter_count, created_at)
+            "INSERT INTO books (id, storage_dir, epub_filename, cover_filename, original_filename, file_size,
+                                title, authors, language, description, publisher, isbn, chapter_count, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(&book_id).bind(&sha256).bind(&filename).bind(file_size)
-        .bind(&inspected.title).bind(&inspected.authors).bind(&detected_lang).bind(&inspected.description)
-        .bind(&inspected.publisher).bind(&inspected.isbn).bind(&cover_hash).bind(&toc_json)
-        .bind(chapter_count).bind(now)
+        .bind(&row.id).bind(&row.storage_dir).bind(&row.epub_filename).bind(&row.cover_filename)
+        .bind(&row.original_filename).bind(row.file_size).bind(&row.title).bind(&row.authors).bind(&row.language)
+        .bind(&row.description).bind(&row.publisher).bind(&row.isbn).bind(row.chapter_count).bind(row.created_at)
         .execute(&state.db)
         .await?;
-
-        results.push(UploadedBookResult {
-            duplicate: false,
-            book: BookSummaryDto {
-                cover_url: make_cover_url(&book_id, &cover_hash),
-                id: book_id,
-                title: inspected.title,
-                authors: inspected.authors,
-                language: detected_lang,
-                file_size,
-                chapter_count,
-                cached_chapters_count: 0,
-                active_translation_job: None,
-                state: ReadingStateDto::default(),
-                created_at: now,
-            },
-        });
+        results.push(UploadedBookResult { id: row.id, duplicate: false });
     }
-
-    if results.is_empty() {
-        return Err(AppError::BadRequest("未检测到上传的 .epub 文件".into()));
-    }
+    if results.is_empty() { return Err(AppError::BadRequest("未检测到上传的 .epub 文件".into())); }
     Ok(Json(UploadBooksResponse { results }))
 }
 
 pub async fn update_book(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AdminUser(_): AdminUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateBookRequest>,
-) -> AppResult<Json<BookSummaryDto>> {
+) -> AppResult<Json<OkResponse>> {
     let mut book = load_book(&state.db, &id).await?;
     if let Some(title) = req.title {
         let t = title.trim();
@@ -355,21 +282,26 @@ pub async fn update_book(
     if let Some(v) = req.publisher { book.publisher = v.trim().to_string(); }
     if let Some(v) = req.isbn { book.isbn = v.trim().to_string(); }
 
-    sqlx::query("UPDATE books SET title = ?, authors = ?, language = ?, description = ?, publisher = ?, isbn = ? WHERE id = ?")
-        .bind(&book.title).bind(&book.authors).bind(&book.language).bind(&book.description)
-        .bind(&book.publisher).bind(&book.isbn).bind(&id)
+    let new_dir = state
+        .storage
+        .update_book_metadata_and_maybe_rename(book.as_ref(), &book.opf_sidecar())
+        .await?;
+    book.storage_dir = new_dir;
+
+    sqlx::query("UPDATE books SET storage_dir = ?, title = ?, authors = ?, language = ?, description = ?, publisher = ?, isbn = ? WHERE id = ?")
+        .bind(&book.storage_dir).bind(&book.title).bind(&book.authors).bind(&book.language)
+        .bind(&book.description).bind(&book.publisher).bind(&book.isbn).bind(&id)
         .execute(&state.db)
         .await?;
-
-    Ok(Json(build_book_summary(&state, &admin.id, book).await?))
+    Ok(Json(OkResponse { ok: true }))
 }
 
 pub async fn replace_book_cover(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AdminUser(_): AdminUser,
     Path(id): Path<String>,
     mut multipart: Multipart,
-) -> AppResult<Json<BookSummaryDto>> {
+) -> AppResult<Json<OkResponse>> {
     let mut book = load_book(&state.db, &id).await?;
     let field = multipart
         .next_field()
@@ -389,29 +321,25 @@ pub async fn replace_book_cover(
         return Err(AppError::BadRequest("封面大小需在 1B – 10MB 之间".into()));
     }
 
-    let cover_key = format!("{}.{ext}", compute_sha256(&bytes));
-    state.storage.put_immutable(BlobKind::Cover, &cover_key, &bytes).await.map_err(|e| AppError::internal(format!("写入封面失败: {e}")))?;
-
-    let old_cover = book.cover_hash.replace(cover_key);
-    sqlx::query("UPDATE books SET cover_hash = ? WHERE id = ?")
-        .bind(&book.cover_hash).bind(&id)
-        .execute(&state.db)
+    let new_cover_file = format!("cover.{ext}");
+    let old_cover_file = book.cover_filename.replace(new_cover_file.clone());
+    state
+        .storage
+        .replace_book_cover(&book.storage_dir, old_cover_file.as_deref(), &new_cover_file, &bytes, &book.opf_sidecar())
         .await?;
 
-    if let Some(old) = old_cover.filter(|old| Some(old) != book.cover_hash.as_ref()) {
-        delete_unreferenced_cover(&state, &old).await;
-    }
-    Ok(Json(build_book_summary(&state, &admin.id, book).await?))
+    sqlx::query("UPDATE books SET cover_filename = ? WHERE id = ?")
+        .bind(&book.cover_filename).bind(&id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(OkResponse { ok: true }))
 }
 
 pub async fn delete_book(State(state): State<AppState>, AdminUser(_): AdminUser, Path(id): Path<String>) -> AppResult<Json<OkResponse>> {
     let book = load_book(&state.db, &id).await?;
     sqlx::query("DELETE FROM books WHERE id = ?").bind(&id).execute(&state.db).await?;
-    state.translation.evict_book_caches(&book.id, &book.sha256);
-    let _ = state.storage.delete(BlobKind::Book, &epub_blob_key(&book.sha256)).await;
-    if let Some(ch) = book.cover_hash {
-        delete_unreferenced_cover(&state, &ch).await;
-    }
+    state.translation.evict_book_caches(&book.id);
+    let _ = state.storage.delete_book_bundle(book.as_ref()).await;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -425,79 +353,113 @@ pub async fn list_books(
     Query(query): Query<ListBooksQuery>,
 ) -> AppResult<Json<BookListResponse>> {
     let all_books: Vec<BookRow> = sqlx::query_as("SELECT * FROM books ORDER BY created_at DESC").fetch_all(&state.db).await?;
-    let (mut summaries, _) = hydrate_books(&state, &user.id, all_books).await?;
+    if all_books.is_empty() {
+        return Ok(Json(BookListResponse {
+            items: Vec::new(),
+            status_counts: StatusCounts { all: 0, reading: 0, unread: 0, finished: 0 },
+        }));
+    }
+
+    let state_rows: Vec<UserBookStateRow> = sqlx::query_as(
+        "SELECT book_id, last_read_at, status, anchor, spine_href, progression, total_progression, bilingual_mode
+         FROM user_book_states WHERE user_id = ?",
+    )
+    .bind(&user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut state_map: HashMap<String, (ReadingStateDto, Option<DateTime<Utc>>)> =
+        state_rows.into_iter().map(|r| (r.book_id, (r.state, r.last_read_at))).collect();
+
+    let mut rows: Vec<(BookRow, ReadingStateDto, Option<DateTime<Utc>>)> = all_books
+        .into_iter()
+        .map(|b| {
+            let (st, lr) = state_map.remove(&b.id).unwrap_or((ReadingStateDto::default(), None));
+            (b, st, lr)
+        })
+        .collect();
 
     let status_counts = StatusCounts {
-        all: summaries.len(),
-        reading: summaries.iter().filter(|b| b.state.status == "reading").count(),
-        unread: summaries.iter().filter(|b| b.state.status == "unread").count(),
-        finished: summaries.iter().filter(|b| b.state.status == "finished").count(),
+        all: rows.len(),
+        reading: rows.iter().filter(|(_, s, _)| s.status == "reading").count(),
+        unread: rows.iter().filter(|(_, s, _)| s.status == "unread").count(),
+        finished: rows.iter().filter(|(_, s, _)| s.status == "finished").count(),
     };
 
     if let Some(status) = query.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
-        summaries.retain(|b| b.state.status == status);
+        rows.retain(|(_, s, _)| s.status == status);
     }
     if let Some(lang) = query.lang.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         let target = lang.to_ascii_lowercase();
-        summaries.retain(|b| {
+        rows.retain(|(b, _, _)| {
             let bl = b.language.to_ascii_lowercase();
             bl == target || bl.starts_with(&format!("{target}-"))
         });
     }
     if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let ql = q.to_lowercase();
-        summaries.retain(|b| b.title.to_lowercase().contains(&ql) || b.authors.to_lowercase().contains(&ql));
+        rows.retain(|(b, _, _)| b.title.to_lowercase().contains(&ql) || b.authors.to_lowercase().contains(&ql));
     }
 
     match query.sort.as_deref().unwrap_or("last_read") {
-        "title" => summaries.sort_by_key(|a| a.title.to_lowercase()),
-        "author" => summaries.sort_by_key(|a| a.authors.to_lowercase()),
-        "added" => summaries.sort_by_key(|a| std::cmp::Reverse(a.created_at)),
-        _ => summaries.sort_by(|a, b| b.state.last_read_at.cmp(&a.state.last_read_at).then_with(|| b.created_at.cmp(&a.created_at))),
+        "title" => rows.sort_by_key(|(a, _, _)| a.title.to_lowercase()),
+        "author" => rows.sort_by_key(|(a, _, _)| a.authors.to_lowercase()),
+        "added" => rows.sort_by_key(|(a, _, _)| std::cmp::Reverse(a.created_at)),
+        _ => rows.sort_by(|(a, _, al), (b, _, bl)| bl.cmp(al).then_with(|| b.created_at.cmp(&a.created_at))),
     }
-    if let Some(limit) = query.limit {
-        summaries.truncate(limit);
+    if let Some(limit) = query.limit { rows.truncate(limit); }
+
+    let target_lang = resolve_target_lang(&state.db).await?;
+    let mut jobs_map = state.translation.active_jobs_map();
+    let mut items = Vec::with_capacity(rows.len());
+    for (b, st, _) in rows {
+        let doc = state.storage.load_translation_doc(b.as_ref(), &target_lang).await?;
+        let job = jobs_map.remove(&b.id);
+        items.push(to_book_summary(&state, b, &doc, job, st));
     }
-    Ok(Json(BookListResponse { items: summaries, status_counts }))
+    Ok(Json(BookListResponse { items, status_counts }))
 }
 
-pub async fn get_book_detail(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<String>) -> AppResult<Json<BookDetailDto>> {
+pub async fn get_book_detail(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<BookDetailDto>> {
     let book = load_book(&state.db, &id).await?;
-    let (original_filename, description, publisher, isbn) = (book.original_filename.clone(), book.description.clone(), book.publisher.clone(), book.isbn.clone());
-    let toc: Vec<TocItem> = serde_json::from_str(&book.toc_json).unwrap_or_default();
-
-    let (mut list, mut cached_map) = hydrate_books(&state, &user.id, vec![book]).await?;
-    let summary = list.pop().unwrap();
-    let cached_spine_hrefs = cached_map.remove(&id).unwrap_or_default();
-
+    let toc = state.storage.get_manifest(book.as_ref()).await.map(|m| m.toc.clone()).unwrap_or_default();
+    let target_lang = resolve_target_lang(&state.db).await?;
+    let doc = state.storage.load_translation_doc(book.as_ref(), &target_lang).await?;
+    let active_job = state.translation.active_job_progress(&book.id);
+    let reading_state = sqlx::query_as::<_, ReadingStateDto>(
+        "SELECT status, anchor, spine_href, progression, total_progression, bilingual_mode
+         FROM user_book_states WHERE user_id = ? AND book_id = ?",
+    )
+    .bind(&user.id)
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or_default();
     let highlights_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM highlights WHERE user_id = ? AND book_id = ?")
-        .bind(&user.id).bind(&id)
-        .fetch_one(&state.db)
-        .await?;
-    let glossary_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM book_glossaries WHERE book_id = ?")
+        .bind(&user.id)
         .bind(&id)
         .fetch_one(&state.db)
         .await?;
 
+    let (file_size, original_filename, description, publisher, isbn) = (
+        book.file_size, book.original_filename.clone(), book.description.clone(), book.publisher.clone(), book.isbn.clone(),
+    );
+    let cached_spine_hrefs = doc.chapters.iter().filter(|(_, blks)| !blks.is_empty()).map(|(h, _)| h.clone()).collect();
+    let glossary_count = doc.glossary.len() as u64;
+    let summary = to_book_summary(&state, book, &doc, active_job, reading_state);
+
     Ok(Json(BookDetailDto {
-        summary,
-        original_filename,
-        description,
-        publisher,
-        isbn,
-        cached_spine_hrefs,
-        highlights_count: highlights_count as u64,
-        glossary_count: glossary_count as u64,
-        toc,
+        summary, file_size, original_filename, description, publisher, isbn, cached_spine_hrefs,
+        highlights_count: highlights_count as u64, glossary_count, toc,
     }))
 }
 
 pub async fn get_book_file(State(state): State<AppState>, AuthUser(_): AuthUser, Path(id): Path<String>) -> AppResult<Response> {
     let book = load_book(&state.db, &id).await?;
-    let bytes = state.storage.get_bytes(BlobKind::Book, &epub_blob_key(&book.sha256)).await.map_err(|e| match e {
-        StorageError::NotFound(_) => AppError::NotFound("电子书文件缺失".into()),
-        other => AppError::internal(other.to_string()),
-    })?;
+    let bytes = state.storage.read_book_epub_bytes(book.as_ref()).await?;
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/epub+zip")
@@ -508,10 +470,8 @@ pub async fn get_book_file(State(state): State<AppState>, AuthUser(_): AuthUser,
 
 pub async fn get_book_cover(State(state): State<AppState>, AuthUser(_): AuthUser, Path(id): Path<String>) -> AppResult<Response> {
     let book = load_book(&state.db, &id).await?;
-    let cover_key = book.cover_hash.ok_or_else(|| AppError::NotFound("该书籍无封面图".into()))?;
-    let bytes = state.storage.get_bytes(BlobKind::Cover, &cover_key).await.map_err(|_| AppError::NotFound("封面文件不存在".into()))?;
-    let mime = mime_guess::from_path(&cover_key).first_or_octet_stream().to_string();
-
+    let (bytes, cover_name) = state.storage.read_book_cover_bytes(book.as_ref()).await?;
+    let mime = mime_guess::from_path(&cover_name).first_or_octet_stream().to_string();
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
@@ -527,27 +487,26 @@ pub async fn upsert_reading_state(
     Json(req): Json<UpdateReadingStateRequest>,
 ) -> AppResult<Json<ReadingStateDto>> {
     ensure_book_exists(&state.db, &id).await?;
-    if let Some(st) = req.status.as_deref()
-        && !matches!(st, "unread" | "reading" | "finished")
-    {
+    if let Some(st) = req.status.as_deref() && !matches!(st, "unread" | "reading" | "finished") {
         return Err(AppError::BadRequest("无效的阅读状态".into()));
     }
-    if let Some(bm) = req.bilingual_mode.as_deref()
-        && !matches!(bm, "original" | "dual" | "translated")
-    {
+    if let Some(bm) = req.bilingual_mode.as_deref() && !matches!(bm, "original" | "dual" | "translated") {
         return Err(AppError::BadRequest("无效的双语模式".into()));
     }
 
     let now = Utc::now();
-    let existing: Option<ReadingStateDto> = sqlx::query_as(
-        "SELECT status, anchor, spine_href, progression, total_progression, bilingual_mode, last_read_at
+    let existing: Option<UserBookStateRow> = sqlx::query_as(
+        "SELECT book_id, last_read_at, status, anchor, spine_href, progression, total_progression, bilingual_mode
          FROM user_book_states WHERE user_id = ? AND book_id = ?",
     )
     .bind(&user.id).bind(&id)
     .fetch_optional(&state.db)
     .await?;
 
-    let mut cur = existing.unwrap_or_else(|| ReadingStateDto { status: "reading".into(), ..Default::default() });
+    let (mut cur, mut last_read_at) = match existing {
+        Some(row) => (row.state, row.last_read_at),
+        None => (ReadingStateDto { status: "reading".into(), ..Default::default() }, None),
+    };
     let touched = req.anchor.is_some() || req.progression.is_some() || req.total_progression.is_some();
 
     if let Some(st) = req.status {
@@ -559,8 +518,8 @@ pub async fn upsert_reading_state(
     if let Some(p) = req.progression { cur.progression = p.clamp(0.0, 1.0); }
     if let Some(tp) = req.total_progression { cur.total_progression = tp.clamp(0.0, 1.0); }
     if let Some(bm) = req.bilingual_mode { cur.bilingual_mode = bm; }
-    if touched || (cur.status != "unread" && cur.last_read_at.is_none()) {
-        cur.last_read_at = Some(now);
+    if touched || (cur.status != "unread" && last_read_at.is_none()) {
+        last_read_at = Some(now);
     }
 
     sqlx::query(
@@ -571,10 +530,9 @@ pub async fn upsert_reading_state(
             progression = excluded.progression, total_progression = excluded.total_progression,
             bilingual_mode = excluded.bilingual_mode, last_read_at = excluded.last_read_at",
     )
-    .bind(&user.id).bind(&id).bind(&cur.status).bind(&cur.anchor)
-    .bind(&cur.spine_href).bind(cur.progression).bind(cur.total_progression).bind(&cur.bilingual_mode).bind(cur.last_read_at)
+    .bind(&user.id).bind(&id).bind(&cur.status).bind(&cur.anchor).bind(&cur.spine_href)
+    .bind(cur.progression).bind(cur.total_progression).bind(&cur.bilingual_mode).bind(last_read_at)
     .execute(&state.db)
     .await?;
-
     Ok(Json(cur))
 }

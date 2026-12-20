@@ -22,9 +22,10 @@ use crate::db::DbPool;
 use crate::epub::TranslatableBlock;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::storage::GlossaryEntry;
 
 const ENC_PREFIX: &str = "v1:";
-const DEFAULT_TARGET_LANG: &str = "zh-CN";
+pub const DEFAULT_TARGET_LANG: &str = "zh-CN";
 
 // ============================================================================
 // AES-256-GCM API Key Encryption & Masking
@@ -118,6 +119,26 @@ pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> App
     load_global_ai_row(db).await?.map(|r| row_to_resolved(r, secret_key)).transpose()
 }
 
+pub async fn resolve_target_lang(db: &DbPool) -> AppResult<String> {
+    let lang: Option<String> = sqlx::query_scalar("SELECT target_lang FROM ai_configs LIMIT 1").fetch_optional(db).await?;
+    Ok(lang.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_TARGET_LANG.into()))
+}
+
+pub async fn load_ai_workbench_meta(db: &DbPool) -> AppResult<(String, Option<String>, Option<String>)> {
+    let row: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT target_lang, translate_model, system_prompt FROM ai_configs LIMIT 1")
+            .fetch_optional(db)
+            .await?;
+    Ok(match row {
+        Some((lang, model, prompt)) => (
+            if lang.trim().is_empty() { DEFAULT_TARGET_LANG.into() } else { lang },
+            (!model.trim().is_empty()).then_some(model),
+            prompt,
+        ),
+        None => (DEFAULT_TARGET_LANG.into(), None, None),
+    })
+}
+
 // ============================================================================
 // LLM Error Passthrough
 // ============================================================================
@@ -125,12 +146,6 @@ pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> App
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
 pub struct LlmError(pub String);
-
-impl LlmError {
-    pub fn code(&self) -> &'static str {
-        "LLM_ERROR"
-    }
-}
 
 #[derive(Deserialize, Default)]
 struct OpenAiErrDetail {
@@ -271,13 +286,6 @@ pub fn detect_degeneration(source: &str, translated: &str) -> bool {
 // Glossary Filtering & Extraction Parser
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GlossaryPromptEntry {
-    pub source_term: String,
-    pub target_term: String,
-    pub note: String,
-}
-
 pub fn text_contains_term(text: &str, term: &str) -> bool {
     let needle = term.trim().to_lowercase();
     if needle.is_empty() { return false; }
@@ -295,11 +303,11 @@ pub fn text_contains_term(text: &str, term: &str) -> bool {
     false
 }
 
-pub fn filter_matching_glossary(blocks: &[TranslatableBlock], glossary: &[GlossaryPromptEntry]) -> Vec<GlossaryPromptEntry> {
+pub fn filter_matching_glossary(blocks: &[TranslatableBlock], glossary: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
     glossary.iter().filter(|g| blocks.iter().any(|b| text_contains_term(&b.text, &g.source_term))).cloned().collect()
 }
 
-pub fn parse_glossary_extraction_output(raw: &str) -> Vec<GlossaryPromptEntry> {
+pub fn parse_glossary_extraction_output(raw: &str) -> Vec<GlossaryEntry> {
     let cleaned = sanitize_llm_output(raw);
     let lower = cleaned.to_ascii_lowercase();
     let (mut out, mut seen, mut pos) = (Vec::new(), HashSet::new(), 0usize);
@@ -314,7 +322,7 @@ pub fn parse_glossary_extraction_output(raw: &str) -> Vec<GlossaryPromptEntry> {
         let t = unescape_xml(extract_xml_attr(attrs, "target").unwrap_or_default().trim());
         let n = unescape_xml(extract_xml_attr(attrs, "note").unwrap_or_default().trim());
         if !s.is_empty() && !t.is_empty() && seen.insert(s.to_lowercase()) {
-            out.push(GlossaryPromptEntry { source_term: s, target_term: t, note: n });
+            out.push(GlossaryEntry { id: String::new(), source_term: s, target_term: t, note: n });
         }
     }
     out
@@ -337,13 +345,6 @@ pub struct BatchContext {
     pub chapter_title: Option<String>,
     pub readonly_context: Vec<ReadonlyContextPair>,
     pub lookahead_sources: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GlossaryCandidate {
-    pub term: String,
-    pub count: usize,
-    pub sample_sentence: String,
 }
 
 #[derive(Debug, Clone)]
@@ -406,7 +407,7 @@ struct StreamChoice {
 fn build_translation_messages(
     blocks: &[TranslatableBlock],
     target_lang: &str,
-    glossary: &[GlossaryPromptEntry],
+    glossary: &[GlossaryEntry],
     ctx: &BatchContext,
     custom_system_prompt: Option<&str>,
 ) -> Vec<ChatMessage> {
@@ -472,9 +473,7 @@ pub struct LlmClient {
 }
 
 impl Default for LlmClient {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl LlmClient {
@@ -518,41 +517,24 @@ impl LlmClient {
         ))
     }
 
-    async fn call_translation_batch(
-        &self,
-        cfg: &ResolvedAiConfig,
-        blocks: &[TranslatableBlock],
-        glossary: &[GlossaryPromptEntry],
-        ctx: &BatchContext,
-    ) -> Result<(String, String, u32, u32), LlmError> {
-        let messages = build_translation_messages(blocks, &cfg.target_lang, glossary, ctx, cfg.system_prompt.as_deref());
-        let payload = serde_json::json!({ "model": cfg.translate_model, "messages": messages });
-        self.post_completion(&cfg.base_url, &cfg.api_key, &payload).await
-    }
-
     pub async fn extract_glossary(
         &self,
         cfg: &ResolvedAiConfig,
         book_title: &str,
         book_description: &str,
-        candidates: &[GlossaryCandidate],
+        excerpt: &str,
     ) -> Result<String, LlmError> {
         let system = format!(
             "You are an expert literary editor preparing a book glossary for translation into {}.\n\
-             Select only genuine proper nouns (characters, places, organizations, key domain concepts) \
-             from the candidate list and propose consistent, natural translations.\n\
+             Identify recurring proper nouns (characters, places, organizations, key domain concepts) \
+             from the book excerpt and propose consistent, natural translations.\n\
              Output ONLY XML elements of the form:\n\
              <term source=\"Original\" target=\"译名\" note=\"简短说明\"/>\n\
              Skip ordinary common words.",
             cfg.target_lang
         );
-        let mut user = format!(
-            "Book Title: {book_title}\nDescription: {}\n\nCandidates:\n",
-            if book_description.is_empty() { "(none)" } else { book_description }
-        );
-        for c in candidates {
-            user.push_str(&format!("- {} (count: {}) | example: {}\n", c.term, c.count, c.sample_sentence));
-        }
+        let desc = if book_description.is_empty() { "(none)" } else { book_description };
+        let user = format!("Book Title: {book_title}\nDescription: {desc}\n\nBook Excerpt:\n{excerpt}");
         let payload = serde_json::json!({
             "model": cfg.translate_model,
             "messages": [ChatMessage { role: "system", content: system }, ChatMessage { role: "user", content: user }],
@@ -656,7 +638,7 @@ pub async fn translate_batch(
     client: &LlmClient,
     cfg: &ResolvedAiConfig,
     blocks: &[TranslatableBlock],
-    book_glossary: &[GlossaryPromptEntry],
+    book_glossary: &[GlossaryEntry],
     ctx: &BatchContext,
 ) -> Result<BatchOutcome, LlmError> {
     let mut outcome = BatchOutcome::default();
@@ -664,7 +646,9 @@ pub async fn translate_batch(
         return Ok(outcome);
     }
     let matched = filter_matching_glossary(blocks, book_glossary);
-    let (raw, finish_reason, inp, out) = client.call_translation_batch(cfg, blocks, &matched, ctx).await?;
+    let messages = build_translation_messages(blocks, &cfg.target_lang, &matched, ctx, cfg.system_prompt.as_deref());
+    let payload = serde_json::json!({ "model": cfg.translate_model, "messages": messages });
+    let (raw, finish_reason, inp, out) = client.post_completion(&cfg.base_url, &cfg.api_key, &payload).await?;
     outcome.input_tokens = inp;
     outcome.output_tokens = out;
 
@@ -774,7 +758,19 @@ fn validate_base_url(url: &str) -> AppResult<String> {
     Ok(t.into())
 }
 
-async fn upsert_global_ai_config(state: &AppState, req: AiConfigPatch) -> AppResult<AiConfigRow> {
+pub async fn get_admin_ai_config(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<AiConfigDto>> {
+    let dto = match load_global_ai_row(&state.db).await? {
+        Some(r) => AiConfigDto::from_row(r, &state.config.secret_key)?,
+        None => AiConfigDto::unconfigured(),
+    };
+    Ok(Json(dto))
+}
+
+pub async fn update_admin_ai_config(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Json(req): Json<AiConfigPatch>,
+) -> AppResult<Json<AiConfigDto>> {
     let existing = load_global_ai_row(&state.db).await?;
     let base_url = validate_base_url(req.base_url.as_deref().unwrap_or(""))?;
     let translate_model = req
@@ -809,23 +805,7 @@ async fn upsert_global_ai_config(state: &AppState, req: AiConfigPatch) -> AppRes
     .execute(&state.db)
     .await?;
 
-    Ok(AiConfigRow { base_url, api_key_encrypted, translate_model, lookup_model, target_lang, system_prompt })
-}
-
-pub async fn get_admin_ai_config(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<AiConfigDto>> {
-    let dto = match load_global_ai_row(&state.db).await? {
-        Some(r) => AiConfigDto::from_row(r, &state.config.secret_key)?,
-        None => AiConfigDto::unconfigured(),
-    };
-    Ok(Json(dto))
-}
-
-pub async fn update_admin_ai_config(
-    State(state): State<AppState>,
-    AdminUser(_): AdminUser,
-    Json(req): Json<AiConfigPatch>,
-) -> AppResult<Json<AiConfigDto>> {
-    let saved = upsert_global_ai_config(&state, req).await?;
+    let saved = AiConfigRow { base_url, api_key_encrypted, translate_model, lookup_model, target_lang, system_prompt };
     Ok(Json(AiConfigDto::from_row(saved, &state.config.secret_key)?))
 }
 
@@ -950,7 +930,7 @@ mod tests {
             TranslatableBlock { block_index: 1, source_hash: "h1".into(), text: "Master Vaelen checked the lens.".into() },
             TranslatableBlock { block_index: 2, source_hash: "h2".into(), text: "The desert night grew quiet.".into() },
         ];
-        let glossary = vec![GlossaryPromptEntry { source_term: "Solis Basin".into(), target_term: "索利斯盆地".into(), note: "地名".into() }];
+        let glossary = vec![GlossaryEntry { id: String::new(), source_term: "Solis Basin".into(), target_term: "索利斯盆地".into(), note: "地名".into() }];
         let out = translate_batch(&client, &cfg, &blocks, &glossary, &BatchContext::default()).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(out.translated.len(), 1);
@@ -969,7 +949,7 @@ mod tests {
     #[test]
     fn translation_messages_include_book_context_sliding_window_and_lookahead() {
         let blocks = vec![TranslatableBlock { block_index: 5, source_hash: "h5".into(), text: "Mira checked the lens.".into() }];
-        let glossary = vec![GlossaryPromptEntry { source_term: "lens".into(), target_term: "镜片".into(), note: String::new() }];
+        let glossary = vec![GlossaryEntry { id: String::new(), source_term: "lens".into(), target_term: "镜片".into(), note: String::new() }];
         let ctx = BatchContext {
             book_title: Some("The Glass Meridian".into()),
             book_description: Some("A quiet astronomical novel.".into()),

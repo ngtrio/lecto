@@ -88,7 +88,6 @@ export interface BookSummaryDto {
   title: string;
   authors: string;
   language: string;
-  file_size: number;
   cover_url?: string | null;
   chapter_count: number;
   cached_chapters_count: number;
@@ -97,6 +96,7 @@ export interface BookSummaryDto {
 }
 
 interface BookDetailDto extends BookSummaryDto {
+  file_size: number;
   original_filename: string;
   description: string;
   publisher: string;
@@ -310,17 +310,17 @@ export const api = {
   adminUploadBooks: (files: File[]) => {
     const fd = new FormData();
     files.forEach((f) => fd.append('files', f, f.name));
-    return fetchChecked('/api/v1/admin/books/upload', { method: 'POST', body: fd }).then((r) => r.json() as Promise<{ results: { duplicate: boolean; book: BookSummaryDto }[] }>);
+    return fetchChecked('/api/v1/admin/books/upload', { method: 'POST', body: fd }).then((r) => r.json() as Promise<{ results: { id: string; duplicate: boolean }[] }>);
   },
   adminGetBookWorkbench: (bookId: string, opts?: { href?: string; proof?: boolean }) =>
     json<AdminBookWorkbenchDto>(`/api/v1/admin/books/${enc(bookId)}/translation-workbench${qs({ href: opts?.href, proof: opts?.proof })}`),
   adminRetryChapterBlock: (bookId: string, data: { spine_href: string; block_index: number }) => json<AdminProofParagraphDto>(`/api/v1/admin/books/${enc(bookId)}/chapters/retry-block`, 'POST', data),
   adminExtractGlossary: (bookId: string) => json<GlossaryTermDto[]>(`/api/v1/admin/books/${enc(bookId)}/glossary/extract`, 'POST'),
-  adminUpdateBook: (bookId: string, data: { title?: string; authors?: string; language?: string; description?: string; publisher?: string; isbn?: string }) => json<BookSummaryDto>(`/api/v1/admin/books/${enc(bookId)}`, 'PATCH', data),
+  adminUpdateBook: (bookId: string, data: { title?: string; authors?: string; language?: string; description?: string; publisher?: string; isbn?: string }) => json<{ ok: boolean }>(`/api/v1/admin/books/${enc(bookId)}`, 'PATCH', data),
   adminReplaceCover: (bookId: string, file: File) => {
     const fd = new FormData();
     fd.append('file', file, file.name);
-    return fetchChecked(`/api/v1/admin/books/${enc(bookId)}/cover`, { method: 'PUT', body: fd }).then((r) => r.json() as Promise<BookSummaryDto>);
+    return fetchChecked(`/api/v1/admin/books/${enc(bookId)}/cover`, { method: 'PUT', body: fd }).then((r) => r.json() as Promise<{ ok: boolean }>);
   },
   adminDeleteBook: (bookId: string) => json<{ ok: boolean }>(`/api/v1/admin/books/${enc(bookId)}`, 'DELETE'),
   adminGetAiConfig: () => json<AiConfigDto>('/api/v1/admin/settings/ai'),

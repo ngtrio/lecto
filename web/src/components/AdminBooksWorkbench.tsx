@@ -128,10 +128,10 @@ export function AdminBooksWorkbench({
 
   const uploadMut = useToastMutation({
     mutationFn: api.adminUploadBooks,
-    invalidate: [['books'], ['tags']],
+    invalidate: [['books']],
     onSuccess: ({ results }) => {
       setImportedCount((n) => n + results.length);
-      if (results[0]) setSelectedBookId(results[0].book.id);
+      if (results[0]) setSelectedBookId(results[0].id);
       const added = results.filter((r) => !r.duplicate).length;
       const dups = results.length - added;
       if (added > 0 && dups > 0) pushToast(`已入库 ${added} 本新书，跳过 ${dups} 本重复文件`, 'success');

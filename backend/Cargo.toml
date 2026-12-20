@@ -44,8 +44,7 @@ chrono = { version = "0.4", features = ["serde"] }
 time = "0.3"
 
 # Pure Read-Only EPUB Parsing & Language Preflight
-zip = { version = "9", default-features = false, features = ["deflate"] }
-roxmltree = "0.20"
+rbook = { version = "0.7", default-features = false }
 scraper = "0.22"
 whatlang = "0.16"
 percent-encoding = "2"
@@ -64,3 +63,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
