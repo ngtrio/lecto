@@ -71,16 +71,19 @@ export interface TocItem {
   children?: TocItem[];
 }
 
-export interface ActiveTranslationJobSummary {
+export interface TranslationJobDto {
+  book_id: string;
   status: string;
   total_chapters: number;
   completed_chapters: number;
+  total_blocks: number;
+  completed_blocks: number;
   failed_blocks_count: number;
-  pause_reason?: string | null;
-  total_blocks?: number | null;
-  completed_blocks?: number | null;
+  actual_input_tokens: number;
+  actual_output_tokens: number;
   current_chapter_href?: string | null;
   current_chapter_title?: string | null;
+  pause_reason?: string | null;
 }
 
 export interface BookSummaryDto {
@@ -91,7 +94,7 @@ export interface BookSummaryDto {
   cover_url?: string | null;
   chapter_count: number;
   cached_chapters_count: number;
-  active_translation_job?: ActiveTranslationJobSummary | null;
+  active_translation_job?: TranslationJobDto | null;
   state: ReadingStateDto;
 }
 
@@ -165,17 +168,6 @@ interface AiConfigPatch {
 export interface TestAiConnectionResponse { ok: boolean; latency_ms: number; model: string; reply_preview: string; error?: string | null; }
 export interface GlossaryTermDto { id: string; source_term: string; target_term: string; note: string; }
 
-interface TranslationJobDto {
-  book_id: string;
-  status: string;
-  total_chapters: number;
-  completed_chapters: number;
-  failed_blocks_count: number;
-  actual_input_tokens: number;
-  actual_output_tokens: number;
-  pause_reason?: string | null;
-}
-
 interface CreateTranslationJobRequest {
   book_id: string;
   target_chapters?: string[];
@@ -191,7 +183,6 @@ export interface AdminWorkbenchChapterDto {
   status: 'completed' | 'running' | 'partial' | 'untranslated' | 'skip';
   total_blocks: number;
   completed_blocks: number;
-  batching_blocks: number;
   failed_blocks: number;
 }
 
@@ -213,26 +204,19 @@ export interface AdminBookWorkbenchDto {
   total_blocks: number;
   completed_blocks: number;
   failed_blocks_count: number;
-  actual_input_tokens: number;
-  actual_output_tokens: number;
   chapters: AdminWorkbenchChapterDto[];
-  proof?: AdminChapterProofDto | null;
 }
 
 interface AdminProofParagraphDto {
   block_index: number;
   source: string;
   translated?: string | null;
-  status: 'translated' | 'batching' | 'pending' | 'failed';
+  status: 'translated' | 'pending' | 'failed';
   error_reason?: string | null;
 }
 
 export interface AdminChapterProofDto {
   spine_href: string;
-  total_blocks: number;
-  completed_blocks: number;
-  batching_blocks: number;
-  failed_blocks: number;
   paragraphs: AdminProofParagraphDto[];
 }
 
@@ -312,8 +296,10 @@ export const api = {
     files.forEach((f) => fd.append('files', f, f.name));
     return fetchChecked('/api/v1/admin/books/upload', { method: 'POST', body: fd }).then((r) => r.json() as Promise<{ results: { id: string; duplicate: boolean }[] }>);
   },
-  adminGetBookWorkbench: (bookId: string, opts?: { href?: string; proof?: boolean }) =>
-    json<AdminBookWorkbenchDto>(`/api/v1/admin/books/${enc(bookId)}/translation-workbench${qs({ href: opts?.href, proof: opts?.proof })}`),
+  adminGetBookWorkbench: (bookId: string) =>
+    json<AdminBookWorkbenchDto>(`/api/v1/admin/books/${enc(bookId)}/translation-workbench`),
+  adminGetChapterProof: (bookId: string, href: string) =>
+    json<AdminChapterProofDto>(`/api/v1/admin/books/${enc(bookId)}/chapters/proof${qs({ href })}`),
   adminRetryChapterBlock: (bookId: string, data: { spine_href: string; block_index: number }) => json<AdminProofParagraphDto>(`/api/v1/admin/books/${enc(bookId)}/chapters/retry-block`, 'POST', data),
   adminExtractGlossary: (bookId: string) => json<GlossaryTermDto[]>(`/api/v1/admin/books/${enc(bookId)}/glossary/extract`, 'POST'),
   adminUpdateBook: (bookId: string, data: { title?: string; authors?: string; language?: string; description?: string; publisher?: string; isbn?: string }) => json<{ ok: boolean }>(`/api/v1/admin/books/${enc(bookId)}`, 'PATCH', data),

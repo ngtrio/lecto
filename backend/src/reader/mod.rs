@@ -1,16 +1,20 @@
 //! Reader domain: streaming sanitized EPUB manifest/chapters/assets,
-//! per-user Highlights & Notes CRUD, and Obsidian-friendly Markdown export.
+//! contextual AI word/sentence lookup SSE, per-user Highlights & Notes CRUD,
+//! and Obsidian-friendly Markdown export.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -20,6 +24,7 @@ use crate::db::ensure_book_exists;
 use crate::epub::{flatten_toc, BookManifest, ChapterContent, TocItem};
 use crate::error::{AppError, AppResult};
 use crate::library::{load_book, BookRow};
+use crate::llm::{require_global_ai_config, LlmError, LookupLlmRequest};
 use crate::state::AppState;
 
 const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
@@ -62,6 +67,13 @@ pub struct CreateHighlightRequest {
 pub struct UpdateHighlightRequest {
     pub color: Option<String>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LookupRequest {
+    pub selected_text: String,
+    pub sentence_context: String,
+    pub chapter_title: Option<String>,
 }
 
 fn validate_color(color: &str) -> AppResult<&'static str> {
@@ -351,4 +363,52 @@ pub async fn export_highlights_md(
         .header(CONTENT_TYPE, "text/markdown; charset=utf-8")
         .body(Body::from(markdown))
         .map_err(|e| AppError::internal(e.to_string()))
+}
+
+fn sse_error_event(e: &LlmError) -> Option<Event> {
+    Event::default().event("error").json_data(serde_json::json!({ "code": "LLM_ERROR", "message": e.to_string() })).ok()
+}
+
+pub async fn lookup_selection_sse(
+    State(state): State<AppState>,
+    AuthUser(_): AuthUser,
+    Path(book_id): Path<String>,
+    Json(req): Json<LookupRequest>,
+) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let book = load_book(&state.db, &book_id).await?;
+    let selected = req.selected_text.trim();
+    if selected.is_empty() { return Err(AppError::BadRequest("选中文本不能为空".into())); }
+    let cfg = require_global_ai_config(&state.db, &state.config.secret_key).await?;
+
+    let is_sentence = selected.split_whitespace().count() > 4 || selected.chars().count() > 60;
+    let llm_req = LookupLlmRequest {
+        selected_text: selected.into(),
+        sentence_context: req.sentence_context.trim().into(),
+        book_title: book.title,
+        chapter_title: req.chapter_title.unwrap_or_default(),
+        target_lang: cfg.target_lang.clone(),
+        is_sentence,
+    };
+
+    let llm = state.llm;
+    let stream = async_stream::stream! {
+        match llm.stream_lookup(&cfg, llm_req).await {
+            Ok(mut deltas) => {
+                let mut full_text = String::new();
+                while let Some(item) = deltas.next().await {
+                    match item {
+                        Ok(chunk) if !chunk.is_empty() => {
+                            full_text.push_str(&chunk);
+                            if let Ok(ev) = Event::default().event("delta").json_data(serde_json::json!({ "text": chunk })) { yield Ok(ev); }
+                        }
+                        Ok(_) => {}
+                        Err(e) => { if let Some(ev) = sse_error_event(&e) { yield Ok(ev); } return; }
+                    }
+                }
+                if let Ok(ev) = Event::default().event("done").json_data(serde_json::json!({ "full_text": full_text })) { yield Ok(ev); }
+            }
+            Err(e) => { if let Some(ev) = sse_error_event(&e) { yield Ok(ev); } }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }

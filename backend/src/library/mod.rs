@@ -16,8 +16,8 @@ use crate::epub::{self, compute_sha256, TocItem};
 use crate::error::{AppError, AppResult};
 use crate::llm::resolve_target_lang;
 use crate::state::AppState;
-use crate::storage::{epub_file_name, BookRef, BookTranslationDoc, OpfSidecar};
-use crate::translation::BookTranslationProgressDto;
+use crate::storage::{epub_file_name, BookRef, OpfSidecar};
+use crate::translation::TranslationJobDto;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct BookRow {
@@ -98,7 +98,7 @@ pub struct BookSummaryDto {
     pub cover_url: Option<String>,
     pub chapter_count: i32,
     pub cached_chapters_count: usize,
-    pub active_translation_job: Option<BookTranslationProgressDto>,
+    pub active_translation_job: Option<TranslationJobDto>,
     pub state: ReadingStateDto,
 }
 
@@ -182,13 +182,13 @@ struct UserBookStateRow {
 fn to_book_summary(
     state: &AppState,
     b: BookRow,
-    doc: &BookTranslationDoc,
-    active_translation_job: Option<BookTranslationProgressDto>,
+    cached_chapters_count: usize,
+    active_translation_job: Option<TranslationJobDto>,
     reading_state: ReadingStateDto,
 ) -> BookSummaryDto {
     BookSummaryDto {
         cover_url: state.storage.cover_url(b.as_ref()),
-        cached_chapters_count: doc.chapters.values().filter(|v| !v.is_empty()).count(),
+        cached_chapters_count,
         active_translation_job,
         state: reading_state,
         id: b.id, title: b.title, authors: b.authors, language: b.language, chapter_count: b.chapter_count,
@@ -409,12 +409,12 @@ pub async fn list_books(
     if let Some(limit) = query.limit { rows.truncate(limit); }
 
     let target_lang = resolve_target_lang(&state.db).await?;
-    let mut jobs_map = state.translation.active_jobs_map();
+    let mut shelf_job = state.translation.shelf_job();
     let mut items = Vec::with_capacity(rows.len());
     for (b, st, _) in rows {
-        let doc = state.storage.load_translation_doc(b.as_ref(), &target_lang).await?;
-        let job = jobs_map.remove(&b.id);
-        items.push(to_book_summary(&state, b, &doc, job, st));
+        let cached_count = state.storage.cached_chapters_count(b.as_ref(), &target_lang).await?;
+        let job = shelf_job.take_if(|j| j.book_id == b.id);
+        items.push(to_book_summary(&state, b, cached_count, job, st));
     }
     Ok(Json(BookListResponse { items, status_counts }))
 }
@@ -449,7 +449,7 @@ pub async fn get_book_detail(
     );
     let cached_spine_hrefs = doc.chapters.iter().filter(|(_, blks)| !blks.is_empty()).map(|(h, _)| h.clone()).collect();
     let glossary_count = doc.glossary.len() as u64;
-    let summary = to_book_summary(&state, book, &doc, active_job, reading_state);
+    let summary = to_book_summary(&state, book, doc.cached_chapters_count(), active_job, reading_state);
 
     Ok(Json(BookDetailDto {
         summary, file_size, original_filename, description, publisher, isbn, cached_spine_hrefs,

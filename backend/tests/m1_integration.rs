@@ -150,7 +150,7 @@ async fn m1_end_to_end_auth_admin_upload_cover_cleanup_and_library_isolation() {
 }
 
 #[tokio::test]
-async fn storage_collision_rename_and_task_level_staging_archive() {
+async fn storage_collision_rename_and_direct_atomic_translation_persistence() {
     let tmp = tempfile::tempdir().unwrap();
     let books_dir = tmp.path().join("books");
     let cfg = AppConfig::for_test_with_books_dir(tmp.path().to_path_buf(), books_dir.clone());
@@ -189,36 +189,22 @@ async fn storage_collision_rename_and_task_level_staging_archive() {
     let glossary = read_json(c.req(Method::GET, &format!("/api/v1/books/{id1}/glossary"), &admin_cookie, None).await).await;
     assert_eq!(glossary.as_array().unwrap().len(), 1);
 
-    // 3. Local per-batch staging (`data/staging/`) + single task-end archive write + crash startup recovery
+    // 3. Direct atomic persistence into `books/<Author>/<Title>/translations/<lang>.json`
     let book2 = lecto_backend::library::load_book(&c.state.db, &id2).await.unwrap();
     let bref2 = book2.as_ref();
-    let staged_file = tmp.path().join("staging").join(format!("{}_zh-CN.json", bref2.id));
-    let archived_file = books_dir.join(bref2.storage_dir).join("translations/zh-CN.json");
+    let tr_file = books_dir.join(bref2.storage_dir).join("translations/zh-CN.json");
 
     c.state.storage.upsert_chapter_blocks(
         bref2,
         "text/ch01.xhtml",
         "zh-CN",
         &[StoredBlock { i: 0, h: "deadbeefdeadbeef".into(), t: "第一章".into() }],
-        false,
     ).await.unwrap();
-    assert!(staged_file.exists() && !archived_file.exists(), "batch write must stay in local staging until job ends");
+    assert!(tr_file.exists(), "batch write persists directly to translations/<lang>.json");
     let live = read_json(c.req(Method::GET, &format!("/api/v1/books/{id2}/chapters/translations?href=text/ch01.xhtml"), &admin_cookie, None).await).await;
     assert_eq!(live["blocks"].as_array().unwrap().len(), 1);
 
-    c.state.storage.flush_translation_doc(bref2, "zh-CN").await.unwrap();
-    assert!(!staged_file.exists() && archived_file.exists(), "job-end flush archives once to books/ and deletes staging");
-
-    // Simulate power loss mid-job: leftover staging file is automatically archived into `books/` on startup
-    c.state.storage.upsert_chapter_blocks(
-        bref2,
-        "text/ch01.xhtml",
-        "zh-CN",
-        &[StoredBlock { i: 1, h: "1111222233334444".into(), t: "断电前暂存段落".into() }],
-        false,
-    ).await.unwrap();
-    assert!(staged_file.exists());
-    let _rebooted = StorageService::init(&cfg).await.unwrap();
-    assert!(!staged_file.exists());
-    assert!(std::fs::read_to_string(&archived_file).unwrap().contains("断电前暂存段落"));
+    let rebooted = StorageService::init(&cfg).unwrap();
+    let reloaded = rebooted.load_translation_doc(bref2, "zh-CN").await.unwrap();
+    assert_eq!(reloaded.chapters["text/ch01.xhtml"][0].t, "第一章");
 }

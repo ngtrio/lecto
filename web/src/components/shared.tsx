@@ -13,10 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  ActiveTranslationJobSummary,
   HighlightColor,
   HighlightDto,
   TocItem,
+  TranslationJobDto,
 } from '@/lib/api/client';
 import { HIGHLIGHT_COLOR_KEYS as COLOR_KEYS, HIGHLIGHT_COLORS } from '@/lib/reader-engine';
 import { useUiStore } from '@/stores/uiStore';
@@ -143,10 +143,10 @@ export function Modal({
 }
 
 /** Job progress measured in blocks when the worker reports them, otherwise in chapters. */
-export function jobProgress(job: ActiveTranslationJobSummary) {
+export function jobProgress(job: TranslationJobDto) {
   const byBlocks = Boolean(job.total_blocks);
   const done = byBlocks ? (job.completed_blocks ?? 0) : job.completed_chapters;
-  const total = byBlocks ? job.total_blocks! : job.total_chapters;
+  const total = byBlocks ? job.total_blocks : job.total_chapters;
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   return { done, total, unit: byBlocks ? '段' : '章', pct };
 }
@@ -156,17 +156,16 @@ export function TranslationJobBadge({
   cachedCount,
   compact = false,
 }: {
-  job?: ActiveTranslationJobSummary | null;
+  job?: TranslationJobDto | null;
   cachedCount: number;
   compact?: boolean;
 }) {
   if (job) {
     const { pct } = jobProgress(job);
-    const active = job.status === 'running' || job.status === 'queued';
+    const active = job.status === 'running';
     const paused = job.status === 'paused';
     const label =
-      job.status === 'running' ? `翻译中 ${pct}%`
-      : job.status === 'queued' ? '排队中'
+      active ? `翻译中 ${pct}%`
       : paused ? `已暂停 ${pct}%`
       : `部分异常 (${job.failed_blocks_count})`;
     const cls = active

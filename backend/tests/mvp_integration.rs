@@ -387,8 +387,8 @@ async fn m3_glossary_extraction_partial_save_and_streaming_lookup() {
     let err_run = h.wait_for_job(&book_id, &["completed_with_errors"]).await;
     assert_eq!(err_run["failed_blocks_count"], 4);
     assert_eq!(h.mock_llm.translate_call_count(), 1);
-    let wb_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
-    assert_eq!(wb_err["proof"]["paragraphs"][0]["error_reason"], "HTTP 429: mock 429");
+    let proof_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    assert_eq!(proof_err["paragraphs"][0]["error_reason"], "HTTP 429: mock 429");
 
     // 2. Truncated + degenerated batch persists valid parsed blocks and marks the rest failed without retrying.
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
@@ -497,6 +497,7 @@ async fn m4_background_jobs_same_lang_guard_quota_circuit_break_checkpoint_resum
     let slow_id = h.upload("slow.epub", &epub2).await;
     h.mock_llm.set_behavior(MockBehavior { delay_ms: 120, ..Default::default() });
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": slow_id}))).await.status(), StatusCode::OK);
+    assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id, "force_retranslate": true}))).await.status(), StatusCode::CONFLICT);
     let stopped = read_json(h.req(Method::POST, &format!("/api/v1/admin/translation-jobs/{slow_id}/stop"), &h.admin_cookie, None).await).await;
     assert_eq!((&stopped["status"], &stopped["pause_reason"]), (&json!("paused"), &json!("管理员手动停止")));
 }
@@ -554,12 +555,15 @@ async fn m5_admin_workbench_proof_target_chapters_single_job_and_contextual_retr
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id, "target_chapters": ["text/ch01.xhtml"]}))).await.status(), StatusCode::OK);
     let _ = h.wait_for_job(&book_id, &["completed"]).await;
 
-    let wb_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    let wb_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
     assert_eq!((&wb_p["status"], &wb_p["completed_chapters"], &wb_p["completed_blocks"]), (&json!("partial"), &json!(1), &json!(4)));
-    assert_eq!((&wb_p["proof"]["spine_href"], &wb_p["proof"]["total_blocks"], &wb_p["proof"]["completed_blocks"]), (&json!("text/ch01.xhtml"), &json!(4), &json!(4)));
+    assert!(wb_p.get("proof").is_none(), "workbench overview must not embed chapter proof HTML");
 
-    let wb_no_proof = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?proof=false"), &h.admin_cookie, None).await).await;
-    assert!(wb_no_proof["proof"].is_null());
+    assert_eq!(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.member_cookie, None).await.status(), StatusCode::FORBIDDEN);
+    let proof_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    assert_eq!(proof_p["spine_href"], "text/ch01.xhtml");
+    assert_eq!(proof_p["paragraphs"].as_array().unwrap().len(), 4);
+    assert!(proof_p["paragraphs"].as_array().unwrap().iter().all(|p| p["status"] == "translated"));
 
     let retried = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":2}))).await).await;
     assert_eq!((&retried["block_index"], &retried["status"]), (&json!(2), &json!("translated")));

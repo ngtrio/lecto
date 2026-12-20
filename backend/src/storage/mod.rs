@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -110,13 +110,10 @@ impl BookTranslationDoc {
     pub fn is_empty(&self) -> bool {
         self.glossary.is_empty() && self.chapters.values().all(Vec::is_empty)
     }
-}
 
-#[derive(Serialize, Deserialize)]
-struct StagedTranslation {
-    storage_dir: String,
-    lang: String,
-    doc: BookTranslationDoc,
+    pub fn cached_chapters_count(&self) -> usize {
+        self.chapters.values().filter(|v| !v.is_empty()).count()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -178,39 +175,33 @@ fn disk_file_stamp(path: &Path) -> Option<DiskFileStamp> {
     })
 }
 
-#[derive(Clone)]
-struct CachedTranslationEntry {
-    staged: bool,
-    stamp: Option<DiskFileStamp>,
-    doc: Arc<BookTranslationDoc>,
+static EMPTY_TRANSLATION_DOC: OnceLock<Arc<BookTranslationDoc>> = OnceLock::new();
+
+fn empty_translation_doc() -> Arc<BookTranslationDoc> {
+    Arc::clone(EMPTY_TRANSLATION_DOC.get_or_init(Default::default))
 }
 
-/// Pure filesystem storage engine (`books/<Author>/<Title>/`) with local per-batch staging
-/// (`<data_dir>/staging/`) so a whole-book translation job writes `books/` only once on finish/pause.
+/// Pure filesystem storage engine (`books/<Author>/<Title>/`) with atomic writes and bounded stamp-checked caches.
 pub struct StorageService {
     books_dir: PathBuf,
-    staging_dir: PathBuf,
     translation_locks: Mutex<HashMap<TranslationKey, AsyncLock>>,
     manifest_cache: Mutex<HashMap<String, Arc<BookManifest>>>,
     preflight_cache: Mutex<HashMap<String, Arc<BookPreflight>>>,
-    translation_cache: Mutex<HashMap<TranslationKey, CachedTranslationEntry>>,
+    translation_cache: Mutex<HashMap<TranslationKey, (DiskFileStamp, Arc<BookTranslationDoc>)>>,
+    chapter_count_cache: Mutex<HashMap<TranslationKey, (DiskFileStamp, usize)>>,
 }
 
 impl StorageService {
-    pub async fn init(config: &AppConfig) -> anyhow::Result<Arc<Self>> {
-        let staging_dir = config.data_dir.join("staging");
+    pub fn init(config: &AppConfig) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&config.books_dir)?;
-        std::fs::create_dir_all(&staging_dir)?;
-        let svc = Arc::new(Self {
+        Ok(Arc::new(Self {
             books_dir: config.books_dir.clone(),
-            staging_dir,
             translation_locks: Mutex::new(HashMap::new()),
             manifest_cache: Mutex::new(HashMap::new()),
             preflight_cache: Mutex::new(HashMap::new()),
             translation_cache: Mutex::new(HashMap::new()),
-        });
-        svc.recover_orphaned_staging().await;
-        Ok(svc)
+            chapter_count_cache: Mutex::new(HashMap::new()),
+        }))
     }
 
     pub fn cover_url(&self, book: BookRef<'_>) -> Option<String> {
@@ -226,10 +217,6 @@ impl StorageService {
     fn translation_lock(&self, book_id: &str, lang: &str) -> AsyncLock {
         let mut g = self.translation_locks.lock().unwrap();
         Arc::clone(g.entry((book_id.to_string(), lang.to_string())).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
-    }
-
-    fn staging_path(&self, book_id: &str, lang: &str) -> PathBuf {
-        self.staging_dir.join(format!("{book_id}_{lang}.json"))
     }
 
     fn books_tr_path(&self, storage_dir: &str, lang: &str) -> PathBuf {
@@ -294,7 +281,6 @@ impl StorageService {
         book: BookRef<'_>,
         opf: &OpfSidecar<'_>,
     ) -> StorageResult<String> {
-        self.flush_book_staged(book).await;
         let cur_dir = book.storage_dir;
         let mut final_dir = cur_dir.to_string();
         let desired_base = format!("{}/{}", author_dir_name(opf.authors), book_dir_name(opf.title));
@@ -344,16 +330,8 @@ impl StorageService {
         self.manifest_cache.lock().unwrap().remove(book.id);
         self.preflight_cache.lock().unwrap().remove(book.id);
         self.translation_cache.lock().unwrap().retain(|(id, _), _| id != book.id);
+        self.chapter_count_cache.lock().unwrap().retain(|(id, _), _| id != book.id);
         self.translation_locks.lock().unwrap().retain(|(id, _), _| id != book.id);
-
-        let prefix = format!("{}_", book.id);
-        if let Ok(mut rd) = tokio::fs::read_dir(&self.staging_dir).await {
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -426,7 +404,7 @@ impl StorageService {
     }
 
     // ========================================================================
-    // Bilingual Sidecar (`translations/<lang>.json`) + Local Staging (`staging/`)
+    // Bilingual Sidecar (`translations/<lang>.json`)
     // ========================================================================
 
     async fn write_books_tr_doc(
@@ -449,38 +427,73 @@ impl StorageService {
         }
     }
 
+    async fn read_tr_doc_from_disk(path: &Path) -> StorageResult<Option<BookTranslationDoc>> {
+        match tokio::fs::read(path).await {
+            Ok(raw) => serde_json::from_slice::<BookTranslationDoc>(&raw)
+                .map(Some)
+                .map_err(|e| StorageError::Io(format!("解析译文文件失败 ({}): {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StorageError::from(e)),
+        }
+    }
+
+    fn cache_tr_doc(&self, key: TranslationKey, stamp: Option<DiskFileStamp>, doc: Option<Arc<BookTranslationDoc>>) {
+        match (stamp, doc) {
+            (Some(s), Some(arc)) => {
+                let cnt = arc.cached_chapters_count();
+                self.chapter_count_cache.lock().unwrap().insert(key.clone(), (s, cnt));
+                let mut g = self.translation_cache.lock().unwrap();
+                if g.len() >= MAX_CACHED_META && !g.contains_key(&key) {
+                    g.clear();
+                }
+                g.insert(key, (s, arc));
+            }
+            _ => {
+                self.translation_cache.lock().unwrap().remove(&key);
+                self.chapter_count_cache.lock().unwrap().remove(&key);
+            }
+        }
+    }
+
+    pub async fn cached_chapters_count(&self, book: BookRef<'_>, lang: &str) -> StorageResult<usize> {
+        let books_path = self.books_tr_path(book.storage_dir, lang);
+        let Some(stamp) = disk_file_stamp(&books_path) else { return Ok(0) };
+        let key = (book.id.to_string(), lang.to_string());
+        if let Some(&(s, cnt)) = self.chapter_count_cache.lock().unwrap().get(&key)
+            && s == stamp
+        {
+            return Ok(cnt);
+        }
+        let Some(doc) = Self::read_tr_doc_from_disk(&books_path).await? else { return Ok(0) };
+        let cnt = doc.cached_chapters_count();
+        self.chapter_count_cache.lock().unwrap().insert(key, (stamp, cnt));
+        Ok(cnt)
+    }
+
     pub async fn load_translation_doc(&self, book: BookRef<'_>, lang: &str) -> StorageResult<Arc<BookTranslationDoc>> {
         let key = (book.id.to_string(), lang.to_string());
         let books_path = self.books_tr_path(book.storage_dir, lang);
+        let Some(stamp) = disk_file_stamp(&books_path) else {
+            self.cache_tr_doc(key, None, None);
+            return Ok(empty_translation_doc());
+        };
 
-        if let Some(hit) = self.translation_cache.lock().unwrap().get(&key).cloned()
-            && (hit.staged || hit.stamp == disk_file_stamp(&books_path))
+        if let Some((s, doc)) = self.translation_cache.lock().unwrap().get(&key).cloned()
+            && s == stamp
         {
-            return Ok(hit.doc);
+            return Ok(doc);
         }
 
-        let sp = self.staging_path(book.id, lang);
-        if let Ok(raw) = tokio::fs::read(&sp).await
-            && let Ok(staged) = serde_json::from_slice::<StagedTranslation>(&raw)
-        {
-            let arc = Arc::new(staged.doc);
-            self.translation_cache.lock().unwrap().insert(key, CachedTranslationEntry { staged: true, stamp: None, doc: Arc::clone(&arc) });
-            return Ok(arc);
-        }
-
-        let stamp = disk_file_stamp(&books_path);
-        let doc = match tokio::fs::read(&books_path).await {
-            Ok(raw) => serde_json::from_slice::<BookTranslationDoc>(&raw)
-                .map_err(|e| StorageError::Io(format!("解析译文文件失败 ({}): {e}", books_path.display())))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BookTranslationDoc::default(),
-            Err(e) => return Err(StorageError::from(e)),
+        let Some(doc) = Self::read_tr_doc_from_disk(&books_path).await? else {
+            self.cache_tr_doc(key, None, None);
+            return Ok(empty_translation_doc());
         };
         let arc = Arc::new(doc);
-        self.translation_cache.lock().unwrap().insert(key, CachedTranslationEntry { staged: false, stamp, doc: Arc::clone(&arc) });
+        self.cache_tr_doc(key, Some(stamp), Some(Arc::clone(&arc)));
         Ok(arc)
     }
 
-    pub async fn mutate_translation_doc<F, R, E>(&self, book: BookRef<'_>, lang: &str, flush_books: bool, mutate: F) -> Result<R, E>
+    pub async fn mutate_translation_doc<F, R, E>(&self, book: BookRef<'_>, lang: &str, mutate: F) -> Result<R, E>
     where
         F: FnOnce(&mut BookTranslationDoc) -> Result<R, E>,
         E: From<StorageError>,
@@ -490,74 +503,10 @@ impl StorageService {
 
         let mut doc = (*self.load_translation_doc(book, lang).await?).clone();
         let result = mutate(&mut doc)?;
-        let key = (book.id.to_string(), lang.to_string());
-        let sp = self.staging_path(book.id, lang);
-
-        if flush_books {
-            let stamp = self.write_books_tr_doc(book.storage_dir, lang, &doc).await?;
-            let _ = Self::remove_if_exists(&sp).await;
-            self.translation_cache.lock().unwrap().insert(key, CachedTranslationEntry { staged: false, stamp, doc: Arc::new(doc) });
-        } else {
-            let staged = StagedTranslation { storage_dir: book.storage_dir.to_string(), lang: lang.to_string(), doc: doc.clone() };
-            let bytes = serde_json::to_vec(&staged).map_err(|e| StorageError::Io(e.to_string()))?;
-            Self::atomic_write(&sp, &bytes).await?;
-            self.translation_cache.lock().unwrap().insert(key, CachedTranslationEntry { staged: true, stamp: None, doc: Arc::new(doc) });
-        }
-        Ok(result)
-    }
-
-    pub async fn flush_translation_doc(&self, book: BookRef<'_>, lang: &str) -> StorageResult<()> {
-        let lock = self.translation_lock(book.id, lang);
-        let _guard = lock.lock().await;
-
-        let sp = self.staging_path(book.id, lang);
-        if !tokio::fs::try_exists(&sp).await.unwrap_or(false) {
-            return Ok(());
-        }
-        let doc = self.load_translation_doc(book, lang).await?;
         let stamp = self.write_books_tr_doc(book.storage_dir, lang, &doc).await?;
-        let _ = Self::remove_if_exists(&sp).await;
-        self.translation_cache.lock().unwrap().insert(
-            (book.id.to_string(), lang.to_string()),
-            CachedTranslationEntry { staged: false, stamp, doc },
-        );
-        Ok(())
-    }
-
-    async fn flush_book_staged(&self, book: BookRef<'_>) {
-        let prefix = format!("{}_", book.id);
-        let Ok(mut rd) = tokio::fs::read_dir(&self.staging_dir).await else { return };
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            if let Some(lang) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix(&prefix))
-                .and_then(|n| n.strip_suffix(".json"))
-            {
-                let _ = self.flush_translation_doc(book, lang).await;
-            }
-        }
-    }
-
-    async fn recover_orphaned_staging(&self) {
-        let Ok(mut rd) = tokio::fs::read_dir(&self.staging_dir).await else { return };
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = tokio::fs::read(&path).await else { continue };
-            let Ok(staged) = serde_json::from_slice::<StagedTranslation>(&raw) else { continue };
-            if !self.books_dir.join(&staged.storage_dir).is_dir() {
-                let _ = tokio::fs::remove_file(&path).await;
-                continue;
-            }
-            if let Err(e) = self.write_books_tr_doc(&staged.storage_dir, &staged.lang, &staged.doc).await {
-                tracing::warn!(dir = %staged.storage_dir, lang = %staged.lang, error = %e, "failed to archive staged translation");
-            } else {
-                let _ = tokio::fs::remove_file(&path).await;
-            }
-        }
+        let key = (book.id.to_string(), lang.to_string());
+        self.cache_tr_doc(key, stamp, stamp.map(|_| Arc::new(doc)));
+        Ok(result)
     }
 
     pub async fn upsert_chapter_blocks(
@@ -566,13 +515,12 @@ impl StorageService {
         spine_href: &str,
         lang: &str,
         blocks: &[StoredBlock],
-        flush_books: bool,
     ) -> StorageResult<()> {
         if blocks.is_empty() {
             return Ok(());
         }
         let norm_href = normalize_rel_href(spine_href);
-        self.mutate_translation_doc(book, lang, flush_books, move |doc| {
+        self.mutate_translation_doc(book, lang, move |doc| {
             let list = doc.chapters.entry(norm_href).or_default();
             let mut by_idx: BTreeMap<i32, StoredBlock> = std::mem::take(list).into_iter().map(|b| (b.i, b)).collect();
             for b in blocks {

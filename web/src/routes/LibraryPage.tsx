@@ -92,7 +92,7 @@ export function LibraryPage({ user }: { user: UserDto }) {
         sort: sortMode,
       }),
     refetchInterval: (q) =>
-      q.state.data?.items?.some((b) => ['running', 'queued'].includes(b.active_translation_job?.status ?? '')) ? 5000 : false,
+      q.state.data?.items?.some((b) => b.active_translation_job?.status === 'running') ? 5000 : false,
   });
 
   const { data: readingRes } = useQuery({
