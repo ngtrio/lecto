@@ -37,7 +37,7 @@ docker compose up -d
 
 Open `http://localhost:8765` to create the initial admin account, then visit `/admin` to configure an AI provider and upload EPUB files.
 
-> The container runs as non-root user `lecto` (UID/GID `1000`) and stores all state under `/data` (`lecto.db`, `.secret_key`, `staging/`, and `books/<Author>/<Title>/`).
+> The container runs as non-root user `lecto` (UID/GID `1000`) and stores all state under `/data` (`lecto.db`, `.secret_key`, and `books/<Author>/<Title>/`).
 
 To build from source instead:
 
@@ -51,7 +51,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LECTO_DATA_DIR` | `./data` (`/data` in Docker) | Local data directory for SQLite (`lecto.db`), `.secret_key`, and translation staging (`staging/`) |
+| `LECTO_DATA_DIR` | `./data` (`/data` in Docker) | Local data directory for SQLite (`lecto.db`) and `.secret_key` |
 | `LECTO_BOOKS_DIR` | `<LECTO_DATA_DIR>/books` | Book library directory (`<Author>/<Title>/` with `.epub`, `metadata.opf`, `cover.*`, `translations/<lang>.json`; can be an `rclone` / NFS mount) |
 | `LECTO_PORT` | `8765` | HTTP listen port |
 | `LECTO_DATABASE_URL` | `sqlite://<LECTO_DATA_DIR>/lecto.db?mode=rwc` | Custom SQLite connection URL |

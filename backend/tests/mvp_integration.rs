@@ -568,6 +568,18 @@ async fn m5_admin_workbench_proof_target_chapters_single_job_and_contextual_retr
     let retried = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":2}))).await).await;
     assert_eq!((&retried["block_index"], &retried["status"]), (&json!(2), &json!("translated")));
 
+    // Single-block retry failure & recovery must stay synchronized with `active_job.failed_blocks_count` and job status
+    h.mock_llm.set_behavior(MockBehavior { degenerate_once_remaining: 1, ..Default::default() });
+    let failed_retry = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":1}))).await).await;
+    assert_eq!(failed_retry["status"], "failed");
+    let wb_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
+    assert_eq!((&wb_err["active_job"]["status"], &wb_err["active_job"]["failed_blocks_count"]), (&json!("completed_with_errors"), &json!(1)));
+
+    let fixed_retry = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":1}))).await).await;
+    assert_eq!(fixed_retry["status"], "translated");
+    let wb_fixed = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
+    assert_eq!((&wb_fixed["active_job"]["status"], &wb_fixed["active_job"]["failed_blocks_count"]), (&json!("completed"), &json!(0)));
+
     // Translate remaining ch02 -> 1 book = 1 in-memory job slot (no SQLite `translation_jobs` table)
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id, "target_chapters": ["text/ch02.xhtml"]}))).await.status(), StatusCode::OK);
     let fin_job = h.wait_for_job(&book_id, &["completed"]).await;

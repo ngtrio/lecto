@@ -13,7 +13,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::db::DbPool;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, OkResponse};
 use crate::state::AppState;
 
 const SESSION_COOKIE_NAME: &str = "lecto_session";
@@ -26,11 +26,11 @@ pub struct UserDto {
     pub username: String,
     pub display_name: String,
     #[serde(skip)]
-    pub password_hash: String,
+    password_hash: String,
     pub role: String,
     pub is_active: bool,
     #[serde(skip)]
-    pub reader_prefs_json: String,
+    reader_prefs_json: String,
     pub created_at: DateTime<Utc>,
 }
 
@@ -126,11 +126,6 @@ pub struct InviteResponse {
 #[derive(Debug, Serialize)]
 pub struct InviteCheckResponse {
     pub valid: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OkResponse {
-    pub ok: bool,
 }
 
 #[derive(Debug, Clone)]

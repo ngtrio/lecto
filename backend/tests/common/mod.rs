@@ -32,7 +32,7 @@ impl AppClient {
 
     pub async fn with_config(tmp: tempfile::TempDir, config: AppConfig) -> Self {
         let db = init_db(&config.database_url).await.unwrap();
-        let state = AppState::init(db, config).await.unwrap();
+        let state = AppState::init(db, config).unwrap();
         let app = build_router(state.clone());
         Self { app, state, _tmp: tmp }
     }

@@ -89,7 +89,6 @@ pub struct TranslatableBlock {
 pub struct PreflightChapter {
     pub spine_href: String,
     pub title: String,
-    pub auto_skip: bool,
     pub skip_reason: Option<String>,
     pub block_hashes: Vec<String>,
 }
@@ -178,7 +177,10 @@ pub fn flatten_toc(items: &[TocItem], out: &mut Vec<(String, String)>) {
 // ============================================================================
 
 /// Extracts standard EPUB 2/3 metadata, spine chapter count, and cover image on upload.
-pub fn read_metadata(bytes: axum::body::Bytes, fallback_filename: &str) -> EpubResult<EpubMetadata> {
+pub fn read_metadata(
+    bytes: impl AsRef<[u8]> + Send + Sync + 'static,
+    fallback_filename: &str,
+) -> EpubResult<EpubMetadata> {
     let epub = Epub::options().skip_toc(true).read(Cursor::new(bytes))?;
     let md = epub.metadata();
 
@@ -273,8 +275,10 @@ pub fn preflight(path: &Path) -> EpubResult<BookPreflight> {
         let title = title_by_href.get(&href).cloned().unwrap_or_else(|| format!("Section {}", idx + 1));
         let is_nav = me.properties().has_property("nav");
         let html_str = me.read_str().unwrap_or_default();
-        let blocks = extract_blocks_from_html(&html_str);
-        let skip_reason = detect_skip_reason(&href, &title, is_nav, &html_str, &guide_skips, blocks.len());
+        let doc = Html::parse_document(&html_str);
+        let root = chapter_root(&doc);
+        let blocks: Vec<TranslatableBlock> = collect_blocks(root).into_iter().map(|(_, b)| b).collect();
+        let skip_reason = detect_skip_reason(&href, &title, is_nav, root, &guide_skips, blocks.len());
 
         if skip_reason.is_none() {
             for b in &blocks {
@@ -288,7 +292,6 @@ pub fn preflight(path: &Path) -> EpubResult<BookPreflight> {
         chapters.push(PreflightChapter {
             spine_href: href,
             title,
-            auto_skip: skip_reason.is_some(),
             skip_reason,
             block_hashes: blocks.into_iter().map(|b| b.source_hash).collect(),
         });
@@ -535,17 +538,17 @@ fn detect_skip_reason(
     href: &str,
     title: &str,
     is_nav: bool,
-    html_str: &str,
+    root: ElementRef<'_>,
     guide_skips: &HashMap<String, String>,
     block_count: usize,
 ) -> Option<String> {
-    const SKIP_KINDS: [(&str, &str, &str); 6] = [
-        ("cover", "cover", "封面页"),
-        ("titlepage", "titlepage", "扉页"),
-        ("copyright", "copyright-page", "版权页"),
-        ("colophon", "colophon", "版权/版本页"),
-        ("toc", "toc", "目录页"),
-        ("index", "index", "索引页"),
+    const SKIP_KINDS: [(&str, &str, &str, &str); 6] = [
+        ("cover", "cover", "doc-cover", "封面页"),
+        ("titlepage", "titlepage", "doc-titlepage", "扉页"),
+        ("copyright", "copyright-page", "doc-credit", "版权页"),
+        ("colophon", "colophon", "doc-colophon", "版权/版本页"),
+        ("toc", "toc", "doc-toc", "目录页"),
+        ("index", "index", "doc-index", "索引页"),
     ];
     if is_nav {
         return Some("导航目录页 (nav)".into());
@@ -554,15 +557,16 @@ fn detect_skip_reason(
         return Some(reason.clone());
     }
     let (lh, lt) = (href.to_ascii_lowercase(), title.to_ascii_lowercase());
-    for (kw, _, label) in SKIP_KINDS {
+    for (kw, _, _, label) in SKIP_KINDS {
         if lh.contains(kw) || lt == kw {
             return Some(label.into());
         }
     }
-    let head = html_str.chars().take(1200).collect::<String>().to_ascii_lowercase();
-    for (_, et, label) in SKIP_KINDS {
-        if head.contains(&format!("epub:type=\"{et}\"")) || head.contains(&format!("epub:type='{et}'")) {
-            return Some(format!("{label} (epub:type)"));
+    for el in std::iter::once(root).chain(root.children().filter_map(ElementRef::wrap).filter(|e| e.value().name() != "nav")) {
+        for (_, et, role, label) in SKIP_KINDS {
+            if has_semantic(&el, &[et], &[role]) {
+                return Some(format!("{label} (epub:type)"));
+            }
         }
     }
     (block_count == 0).then(|| "无正文文本（纯图片/空白页）".into())

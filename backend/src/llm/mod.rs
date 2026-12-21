@@ -1,10 +1,9 @@
-//! Pure OpenAI-Compatible LLM HTTP/SSE client, XML `<t id="N">` batch protocol,
-//! `<think>` sanitizer, runaway detection, and single-shot batch translation (zero DB/Axum dependencies).
+//! OpenAI-Compatible LLM HTTP/SSE client, XML `<t id="N">` batch protocol,
+//! `<think>` sanitizer, runaway detection, single-shot batch translation, and AI config settings.
 
-pub mod settings;
+mod settings;
 
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
@@ -14,9 +13,8 @@ use crate::epub::TranslatableBlock;
 use crate::storage::GlossaryEntry;
 
 pub use settings::{
-    get_admin_ai_config, load_ai_workbench_meta, require_global_ai_config,
-    resolve_global_ai_config, resolve_target_lang, test_admin_ai_config, update_admin_ai_config,
-    ResolvedAiConfig, DEFAULT_TARGET_LANG,
+    get_admin_ai_config, load_ai_workbench_meta, require_global_ai_config, resolve_target_lang,
+    test_admin_ai_config, update_admin_ai_config, ResolvedAiConfig,
 };
 
 // ============================================================================
@@ -95,7 +93,7 @@ impl StreamingThinkFilter {
     }
 }
 
-pub fn sanitize_llm_output(raw: &str) -> String {
+fn sanitize_llm_output(raw: &str) -> String {
     let mut filter = StreamingThinkFilter::default();
     let mut cleaned = filter.push(raw);
     cleaned.push_str(&filter.finish());
@@ -132,7 +130,7 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
-pub fn parse_xml_translation_tags(raw: &str, expected_ids: &HashSet<i32>) -> HashMap<i32, String> {
+fn parse_xml_translation_tags(raw: &str, expected_ids: &HashSet<i32>) -> HashMap<i32, String> {
     let cleaned = sanitize_llm_output(raw);
     let lower = cleaned.to_ascii_lowercase();
     let bytes = cleaned.as_bytes();
@@ -157,7 +155,7 @@ pub fn parse_xml_translation_tags(raw: &str, expected_ids: &HashSet<i32>) -> Has
     results
 }
 
-pub fn detect_degeneration(source: &str, translated: &str) -> bool {
+fn detect_degeneration(source: &str, translated: &str) -> bool {
     let (src_len, tr_len) = (source.chars().count(), translated.chars().count());
     tr_len == 0 || (src_len >= 12 && tr_len > src_len.saturating_mul(6).saturating_add(300))
 }
@@ -166,7 +164,7 @@ pub fn detect_degeneration(source: &str, translated: &str) -> bool {
 // Glossary Filtering & Extraction Parser
 // ============================================================================
 
-pub fn text_contains_term(text: &str, term: &str) -> bool {
+fn text_contains_term(text: &str, term: &str) -> bool {
     let needle = term.trim().to_lowercase();
     if needle.is_empty() { return false; }
     let hay = text.to_lowercase();
@@ -183,7 +181,7 @@ pub fn text_contains_term(text: &str, term: &str) -> bool {
     false
 }
 
-pub fn filter_matching_glossary(blocks: &[TranslatableBlock], glossary: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
+fn filter_matching_glossary(blocks: &[TranslatableBlock], glossary: &[GlossaryEntry]) -> Vec<GlossaryEntry> {
     glossary.iter().filter(|g| blocks.iter().any(|b| text_contains_term(&b.text, &g.source_term))).cloned().collect()
 }
 
@@ -225,16 +223,6 @@ pub struct BatchContext {
     pub chapter_title: Option<String>,
     pub readonly_context: Vec<ReadonlyContextPair>,
     pub lookahead_sources: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LookupLlmRequest {
-    pub selected_text: String,
-    pub sentence_context: String,
-    pub book_title: String,
-    pub chapter_title: String,
-    pub target_lang: String,
-    pub is_sentence: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,10 +341,6 @@ pub struct LlmClient {
     http: reqwest::Client,
 }
 
-impl Default for LlmClient {
-    fn default() -> Self { Self::new() }
-}
-
 impl LlmClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
@@ -427,15 +411,19 @@ impl LlmClient {
     pub async fn stream_lookup(
         &self,
         cfg: &ResolvedAiConfig,
-        req: LookupLlmRequest,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send>>, LlmError> {
-        let system = if req.is_sentence {
+        selected_text: &str,
+        sentence_context: &str,
+        book_title: &str,
+        chapter_title: &str,
+    ) -> Result<impl Stream<Item = Result<String, LlmError>> + Send + use<>, LlmError> {
+        let is_sentence = selected_text.split_whitespace().count() > 4 || selected_text.chars().count() > 60;
+        let system = if is_sentence {
             format!(
                 "你是精读助手，用简洁清晰的 Markdown（目标语言：{}）解析英文长难句：\n\
                  1. **语境意译**：结合上下文给出自然流畅的译文；\n\
                  2. **结构与短语拆解**：用 2–4 条要点点明从句结构、核心短语或文化隐喻。\n\
                  保持精炼，直接输出内容，不要寒暄。",
-                req.target_lang
+                cfg.target_lang
             )
         } else {
             format!(
@@ -444,14 +432,14 @@ impl LlmClient {
                  2. **当前语境释义**（加粗给出最贴切的一句中文义）；\n\
                  3. **简明语境解析 / 常见用法**（1–2 句点到为止）。\n\
                  直接输出内容，不要寒暄。",
-                req.target_lang
+                cfg.target_lang
             )
         };
         let mut user = String::new();
-        if !req.book_title.trim().is_empty() { user.push_str(&format!("书籍：{}\n", req.book_title.trim())); }
-        if !req.chapter_title.trim().is_empty() { user.push_str(&format!("章节：{}\n", req.chapter_title.trim())); }
-        user.push_str(&format!("选中文本：{}\n", req.selected_text.trim()));
-        if !req.sentence_context.trim().is_empty() { user.push_str(&format!("所在语境：{}\n", req.sentence_context.trim())); }
+        if !book_title.trim().is_empty() { user.push_str(&format!("书籍：{}\n", book_title.trim())); }
+        if !chapter_title.trim().is_empty() { user.push_str(&format!("章节：{}\n", chapter_title.trim())); }
+        user.push_str(&format!("选中文本：{}\n", selected_text.trim()));
+        if !sentence_context.trim().is_empty() { user.push_str(&format!("所在语境：{}\n", sentence_context.trim())); }
 
         let payload = serde_json::json!({
             "model": cfg.lookup_model,
@@ -484,7 +472,7 @@ impl LlmClient {
             let tail = think_filter.finish();
             if !tail.is_empty() { yield Ok(tail); }
         };
-        Ok(Box::pin(stream))
+        Ok(stream)
     }
 
     pub async fn test_connection(&self, base_url: &str, api_key: &str, model: &str) -> Result<String, LlmError> {

@@ -2,8 +2,8 @@
 //! - Global single-slot background job runtime (`Mutex<Option<JobSlot>>` + `AbortHandle`)
 //! - Token/paragraph batching, sliding-window context assembly & chapter cache reads
 
-pub mod glossary;
-pub mod workbench;
+mod glossary;
+mod workbench;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -14,15 +14,15 @@ use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 
 use crate::auth::{AdminUser, AuthUser};
+use crate::db::{load_book, BookRow};
 use crate::epub::{estimate_tokens, normalize_rel_href, TranslatableBlock};
 use crate::error::{AppError, AppResult};
-use crate::library::{load_book, BookRow};
 use crate::llm::{
     require_global_ai_config, resolve_target_lang, translate_batch, BatchContext, BatchOutcome,
     FailedBlock, LlmError, ReadonlyContextPair, ResolvedAiConfig,
 };
 use crate::state::AppState;
-use crate::storage::{BookTranslationDoc, GlossaryEntry, StorageError, StoredBlock};
+use crate::storage::{BookTranslationDoc, GlossaryEntry, StoredBlock};
 
 pub use glossary::{
     create_glossary_entry, delete_glossary_entry, extract_book_glossary, list_glossary,
@@ -84,7 +84,6 @@ pub struct TranslationJobDto {
 #[derive(Debug, Deserialize)]
 pub struct CreateTranslationJobRequest {
     pub book_id: String,
-    #[serde(default)]
     pub target_chapters: Option<Vec<String>>,
     #[serde(default)]
     pub allow_same_language: bool,
@@ -106,52 +105,102 @@ struct TargetChapter {
     block_hashes: Vec<String>,
 }
 
-pub(super) struct JobSlot {
-    pub(super) job: TranslationJobDto,
-    pub(super) abort: Option<AbortHandle>,
-    pub(super) failed_blocks: HashMap<String, HashMap<i32, String>>,
+enum JobPhase {
+    Running {
+        abort: AbortHandle,
+        current_chapter: Option<(String, String)>,
+    },
+    Paused(String),
+    Finished,
+}
+
+struct JobSlot {
+    book_id: String,
+    phase: JobPhase,
+    total_chapters: i32,
+    completed_chapters: i32,
+    total_blocks: i32,
+    completed_blocks: i32,
+    actual_input_tokens: i32,
+    actual_output_tokens: i32,
+    failed_blocks: HashMap<String, HashMap<i32, String>>,
+}
+
+impl JobSlot {
+    fn is_running(&self) -> bool {
+        matches!(self.phase, JobPhase::Running { .. })
+    }
+
+    fn to_dto(&self) -> TranslationJobDto {
+        let failed_blocks_count = self.failed_blocks.values().map(HashMap::len).sum::<usize>() as i32;
+        let (status, cur, pause_reason) = match &self.phase {
+            JobPhase::Running { current_chapter, .. } => ("running", current_chapter.clone(), None),
+            JobPhase::Paused(reason) => ("paused", None, Some(reason.clone())),
+            JobPhase::Finished if failed_blocks_count > 0 => ("completed_with_errors", None, None),
+            JobPhase::Finished => ("completed", None, None),
+        };
+        let (current_chapter_href, current_chapter_title) = cur.map_or((None, None), |(h, t)| (Some(h), Some(t)));
+        TranslationJobDto {
+            book_id: self.book_id.clone(), status: status.into(),
+            total_chapters: self.total_chapters, completed_chapters: self.completed_chapters,
+            total_blocks: self.total_blocks, completed_blocks: self.completed_blocks,
+            failed_blocks_count,
+            actual_input_tokens: self.actual_input_tokens, actual_output_tokens: self.actual_output_tokens,
+            current_chapter_href, current_chapter_title, pause_reason,
+        }
+    }
 }
 
 #[derive(Default)]
-pub struct TranslationRuntime(pub(super) Mutex<Option<JobSlot>>);
+pub struct TranslationRuntime(Mutex<Option<JobSlot>>);
 
 impl TranslationRuntime {
     pub fn evict_book_caches(&self, book_id: &str) {
-        if let Some(slot) = self.0.lock().unwrap().take_if(|s| s.job.book_id == book_id)
-            && let Some(h) = slot.abort
+        if let Some(slot) = self.0.lock().unwrap().take_if(|s| s.book_id == book_id)
+            && let JobPhase::Running { abort, .. } = slot.phase
         {
-            h.abort();
+            abort.abort();
         }
     }
 
     pub fn shelf_job(&self) -> Option<TranslationJobDto> {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| &s.job)
-            .filter(|j| is_shelf_visible(&j.status))
-            .cloned()
+        self.0.lock().unwrap().as_ref().map(JobSlot::to_dto).filter(|j| is_shelf_visible(&j.status))
     }
 
     pub fn active_job_progress(&self, book_id: &str) -> Option<TranslationJobDto> {
         self.shelf_job().filter(|j| j.book_id == book_id)
     }
 
+    pub(super) fn book_snapshot(&self, book_id: &str) -> (HashMap<String, HashMap<i32, String>>, Option<TranslationJobDto>) {
+        match self.0.lock().unwrap().as_ref().filter(|s| s.book_id == book_id) {
+            Some(s) => (s.failed_blocks.clone(), Some(s.to_dto())),
+            None => (HashMap::new(), None),
+        }
+    }
+
+    pub(super) fn record_block_retry(&self, book_id: &str, spine_href: &str, block_index: i32, err: Option<&str>) {
+        let mut guard = self.0.lock().unwrap();
+        let Some(s) = guard.as_mut().filter(|s| s.book_id == book_id) else { return };
+        if let Some(reason) = err {
+            s.failed_blocks.entry(spine_href.to_string()).or_default().insert(block_index, reason.to_string());
+            return;
+        }
+        let (removed, empty) = s.failed_blocks.get_mut(spine_href).map_or((false, false), |fm| (fm.remove(&block_index).is_some(), fm.is_empty()));
+        if empty { s.failed_blocks.remove(spine_href); }
+        if removed { s.completed_blocks = (s.completed_blocks + 1).min(s.total_blocks); }
+    }
+
     fn is_running(&self) -> bool {
-        self.0.lock().unwrap().as_ref().is_some_and(|s| s.job.status == "running")
+        self.0.lock().unwrap().as_ref().is_some_and(JobSlot::is_running)
     }
 
     fn update_current_task(&self, f: impl FnOnce(&mut JobSlot)) -> bool {
         let task_id = tokio::task::id();
         let mut guard = self.0.lock().unwrap();
         if let Some(slot) = guard.as_mut()
-            && slot.abort.as_ref().is_some_and(|h| h.id() == task_id)
+            && matches!(&slot.phase, JobPhase::Running { abort, .. } if abort.id() == task_id)
         {
             f(slot);
-            if slot.job.status != "running" {
-                slot.abort = None;
-            }
             true
         } else {
             false
@@ -177,7 +226,7 @@ async fn run_background_job(
             }
         };
         if chapter_fully_cached(&cur_doc, &ch.spine_href, &ch.block_hashes) {
-            if !state.translation.update_current_task(|s| s.job.completed_chapters += 1) { return; }
+            if !state.translation.update_current_task(|s| s.completed_chapters += 1) { return; }
             continue;
         }
 
@@ -198,13 +247,14 @@ async fn run_background_job(
             }
         }
         if missing.is_empty() {
-            if !state.translation.update_current_task(|s| s.job.completed_chapters += 1) { return; }
+            if !state.translation.update_current_task(|s| s.completed_chapters += 1) { return; }
             continue;
         }
 
         if !state.translation.update_current_task(|s| {
-            s.job.current_chapter_href = Some(ch.spine_href.clone());
-            s.job.current_chapter_title = Some(ch.title.clone());
+            if let JobPhase::Running { current_chapter, .. } = &mut s.phase {
+                *current_chapter = Some((ch.spine_href.clone(), ch.title.clone()));
+            }
         }) {
             return;
         }
@@ -223,18 +273,14 @@ async fn run_background_job(
             break;
         }
 
-        if !state.translation.update_current_task(|s| s.job.completed_chapters += 1) { return; }
+        if !state.translation.update_current_task(|s| s.completed_chapters += 1) { return; }
     }
 
     state.translation.update_current_task(|s| {
-        s.job.current_chapter_href = None;
-        s.job.current_chapter_title = None;
-        if let Some(msg) = pause_error {
-            s.job.status = "paused".into();
-            s.job.pause_reason = Some(msg);
-        } else {
-            s.job.status = if s.job.failed_blocks_count > 0 { "completed_with_errors" } else { "completed" }.into();
-        }
+        s.phase = match pause_error {
+            Some(msg) => JobPhase::Paused(msg),
+            None => JobPhase::Finished,
+        };
     });
 }
 
@@ -284,15 +330,15 @@ async fn translate_chapter_batches(
         if !state.translation.update_current_task(|s| {
             if let Some(fm) = s.failed_blocks.get_mut(spine_href) {
                 for blk in &persisted { fm.remove(&blk.i); }
+                if fm.is_empty() { s.failed_blocks.remove(spine_href); }
             }
             if !outcome.failed.is_empty() {
                 let fm = s.failed_blocks.entry(spine_href.to_string()).or_default();
                 for f in &outcome.failed { fm.insert(f.block_index, f.reason.clone()); }
             }
-            s.job.failed_blocks_count += outcome.failed.len() as i32;
-            s.job.actual_input_tokens = s.job.actual_input_tokens.saturating_add(outcome.input_tokens as i32);
-            s.job.actual_output_tokens = s.job.actual_output_tokens.saturating_add(outcome.output_tokens as i32);
-            s.job.completed_blocks = (s.job.completed_blocks + persisted.len() as i32).min(s.job.total_blocks);
+            s.actual_input_tokens = s.actual_input_tokens.saturating_add(outcome.input_tokens as i32);
+            s.actual_output_tokens = s.actual_output_tokens.saturating_add(outcome.output_tokens as i32);
+            s.completed_blocks = (s.completed_blocks + persisted.len() as i32).min(s.total_blocks);
         }) {
             return Ok(());
         }
@@ -439,7 +485,7 @@ pub async fn create_translation_job(
         .filter(|c| !c.block_hashes.is_empty())
         .filter(|c| match &explicit_set {
             Some(set) => set.contains(&normalize_rel_href(&c.spine_href)),
-            None => !c.auto_skip,
+            None => c.skip_reason.is_none(),
         })
         .map(|c| TargetChapter {
             spine_href: c.spine_href.clone(),
@@ -457,7 +503,7 @@ pub async fn create_translation_job(
                 for h in &target_hrefs {
                     doc.chapters.remove(&normalize_rel_href(h));
                 }
-                Ok::<_, StorageError>(())
+                Ok(())
             })
             .await?;
     }
@@ -466,39 +512,33 @@ pub async fn create_translation_job(
 
     let dto = {
         let mut guard = state.translation.0.lock().unwrap();
-        if guard.as_ref().is_some_and(|s| s.job.status == "running") {
+        if guard.as_ref().is_some_and(JobSlot::is_running) {
             return Err(AppError::Conflict("已有正在进行的后台翻译任务，请先停止或等待当前任务完成".into()));
         }
         let mut failed_blocks = guard
             .take()
-            .filter(|s| s.job.book_id == book.id)
+            .filter(|s| s.book_id == book.id)
             .map(|s| s.failed_blocks)
             .unwrap_or_default();
         for href in &target_hrefs {
             failed_blocks.remove(href);
         }
-        let job = TranslationJobDto {
-            book_id: book.id.clone(),
-            status: "running".into(),
-            total_chapters: chapters.len() as i32,
+        let book_id = book.id.clone();
+        let total_chapters = chapters.len() as i32;
+        let handle = tokio::spawn(run_background_job(state.clone(), book, cfg, chapters));
+        let slot = JobSlot {
+            book_id,
+            phase: JobPhase::Running { abort: handle.abort_handle(), current_chapter: None },
+            total_chapters,
             completed_chapters: 0,
             total_blocks,
             completed_blocks,
-            failed_blocks_count: 0,
             actual_input_tokens: 0,
             actual_output_tokens: 0,
-            current_chapter_href: None,
-            current_chapter_title: None,
-            pause_reason: None,
-        };
-        let dto = job.clone();
-        let task_state = state.clone();
-        let handle = tokio::spawn(run_background_job(task_state, book, cfg, chapters));
-        *guard = Some(JobSlot {
-            job,
-            abort: Some(handle.abort_handle()),
             failed_blocks,
-        });
+        };
+        let dto = slot.to_dto();
+        *guard = Some(slot);
         dto
     };
 
@@ -513,19 +553,15 @@ pub async fn stop_translation_job(
     let mut guard = state.translation.0.lock().unwrap();
     let slot = guard
         .as_mut()
-        .filter(|s| s.job.book_id == book_id)
+        .filter(|s| s.book_id == book_id)
         .ok_or_else(|| AppError::NotFound("翻译任务不存在".into()))?;
-    if slot.job.status != "running" {
-        return Err(AppError::BadRequest(format!("当前状态（{}）无需停止", slot.job.status)));
-    }
-    if let Some(h) = slot.abort.take() {
-        h.abort();
-    }
-    slot.job.status = "paused".into();
-    slot.job.current_chapter_href = None;
-    slot.job.current_chapter_title = None;
-    slot.job.pause_reason = Some("管理员手动停止".into());
-    Ok(Json(slot.job.clone()))
+    let cur = slot.to_dto();
+    let JobPhase::Running { abort, .. } = &slot.phase else {
+        return Err(AppError::BadRequest(format!("当前状态（{}）无需停止", cur.status)));
+    };
+    abort.abort();
+    slot.phase = JobPhase::Paused("管理员手动停止".into());
+    Ok(Json(slot.to_dto()))
 }
 
 #[cfg(test)]

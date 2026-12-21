@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -13,6 +13,7 @@ use crate::epub::{
     self, escape_xml, normalize_rel_href, BookManifest, BookPreflight, ChapterContent, EpubError,
     TranslatableBlock,
 };
+use crate::error::{AppError, AppResult};
 
 const MAX_CACHED_META: usize = 32;
 type TranslationKey = (String, String);
@@ -34,11 +35,11 @@ fn safe_name(raw: &str, fallback: &str) -> String {
 
 fn author_dir_name(authors: &str) -> String { safe_name(authors, "Unknown Author") }
 fn book_dir_name(title: &str) -> String { safe_name(title, "Untitled Book") }
-pub fn epub_file_name(title: &str) -> String { format!("{}.epub", safe_name(title, "book")) }
+pub(crate) fn epub_file_name(title: &str) -> String { format!("{}.epub", safe_name(title, "book")) }
 
 /// Write-only standard OPF 2.0 / Dublin Core `metadata.opf` sidecar for external ebook tools.
 #[derive(Debug, Clone, Copy)]
-pub struct OpfSidecar<'a> {
+pub(crate) struct OpfSidecar<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub authors: &'a str,
@@ -51,7 +52,7 @@ pub struct OpfSidecar<'a> {
 }
 
 impl OpfSidecar<'_> {
-    pub fn to_xml(&self) -> String {
+    fn to_xml(self) -> String {
         let mut out = String::with_capacity(768);
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         out.push_str("<package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"lecto_id\" version=\"2.0\">\n");
@@ -116,39 +117,6 @@ impl BookTranslationDoc {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum StorageError {
-    #[error("文件不存在")]
-    NotFound,
-    #[error("章节不存在: {0}")]
-    MissingChapter(String),
-    #[error("禁止访问的资源: {0}")]
-    ForbiddenAsset(String),
-    #[error("解析电子书失败: {0}")]
-    Epub(String),
-    #[error("存储读写失败: {0}")]
-    Io(String),
-}
-
-impl From<std::io::Error> for StorageError {
-    fn from(e: std::io::Error) -> Self {
-        if e.kind() == std::io::ErrorKind::NotFound { Self::NotFound } else { Self::Io(e.to_string()) }
-    }
-}
-
-impl From<EpubError> for StorageError {
-    fn from(e: EpubError) -> Self {
-        match e {
-            EpubError::MissingEntry(m) => Self::MissingChapter(m),
-            EpubError::ForbiddenAsset(m) => Self::ForbiddenAsset(m),
-            EpubError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Self::NotFound,
-            other => Self::Epub(other.to_string()),
-        }
-    }
-}
-
-pub type StorageResult<T> = Result<T, StorageError>;
-
 #[derive(Debug, Clone, Copy)]
 pub struct BookRef<'a> {
     pub id: &'a str,
@@ -175,12 +143,6 @@ fn disk_file_stamp(path: &Path) -> Option<DiskFileStamp> {
     })
 }
 
-static EMPTY_TRANSLATION_DOC: OnceLock<Arc<BookTranslationDoc>> = OnceLock::new();
-
-fn empty_translation_doc() -> Arc<BookTranslationDoc> {
-    Arc::clone(EMPTY_TRANSLATION_DOC.get_or_init(Default::default))
-}
-
 /// Pure filesystem storage engine (`books/<Author>/<Title>/`) with atomic writes and bounded stamp-checked caches.
 pub struct StorageService {
     books_dir: PathBuf,
@@ -188,30 +150,29 @@ pub struct StorageService {
     manifest_cache: Mutex<HashMap<String, Arc<BookManifest>>>,
     preflight_cache: Mutex<HashMap<String, Arc<BookPreflight>>>,
     translation_cache: Mutex<HashMap<TranslationKey, (DiskFileStamp, Arc<BookTranslationDoc>)>>,
-    chapter_count_cache: Mutex<HashMap<TranslationKey, (DiskFileStamp, usize)>>,
 }
 
 impl StorageService {
-    pub fn init(config: &AppConfig) -> anyhow::Result<Arc<Self>> {
+    pub fn init(config: &AppConfig) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&config.books_dir)?;
-        Ok(Arc::new(Self {
+        Ok(Self {
             books_dir: config.books_dir.clone(),
             translation_locks: Mutex::new(HashMap::new()),
             manifest_cache: Mutex::new(HashMap::new()),
             preflight_cache: Mutex::new(HashMap::new()),
             translation_cache: Mutex::new(HashMap::new()),
-            chapter_count_cache: Mutex::new(HashMap::new()),
-        }))
+        })
     }
 
-    pub fn cover_url(&self, book: BookRef<'_>) -> Option<String> {
+    pub(crate) fn cover_version(&self, book: BookRef<'_>) -> Option<String> {
         let cf = book.cover_filename.filter(|s| !s.is_empty())?;
-        let ver = std::fs::metadata(self.books_dir.join(book.storage_dir).join(cf))
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or_else(|| cf.to_string(), |d| format!("{:x}", d.as_millis()));
-        Some(format!("/api/v1/books/{}/cover?v={ver}", book.id))
+        Some(
+            std::fs::metadata(self.books_dir.join(book.storage_dir).join(cf))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or_else(|| cf.to_string(), |d| format!("{:x}", d.as_millis())),
+        )
     }
 
     fn translation_lock(&self, book_id: &str, lang: &str) -> AsyncLock {
@@ -223,8 +184,8 @@ impl StorageService {
         self.books_dir.join(storage_dir).join("translations").join(format!("{lang}.json"))
     }
 
-    async fn atomic_write(target: &Path, bytes: &[u8]) -> StorageResult<()> {
-        let parent = target.parent().ok_or_else(|| StorageError::Io("无效的目标路径".into()))?;
+    async fn atomic_write(target: &Path, bytes: &[u8]) -> AppResult<()> {
+        let parent = target.parent().ok_or_else(|| AppError::internal("无效的目标路径"))?;
         tokio::fs::create_dir_all(parent).await?;
         let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("file");
         let tmp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
@@ -236,11 +197,11 @@ impl StorageService {
         Ok(())
     }
 
-    async fn remove_if_exists(path: &Path) -> StorageResult<()> {
+    async fn remove_if_exists(path: &Path) -> AppResult<()> {
         match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StorageError::from(e)),
+            Err(e) => Err(AppError::from(e)),
         }
     }
 
@@ -260,14 +221,14 @@ impl StorageService {
         format!("{author_seg}/{base_title} ({})", &Uuid::now_v7().to_string()[..8])
     }
 
-    pub async fn write_new_book_bundle(
+    pub(crate) async fn write_new_book_bundle(
         &self,
         storage_dir: &str,
         opf: &OpfSidecar<'_>,
         epub_filename: &str,
         epub_bytes: &[u8],
         cover: Option<(&str, &[u8])>,
-    ) -> StorageResult<()> {
+    ) -> AppResult<()> {
         let dir = self.books_dir.join(storage_dir);
         Self::atomic_write(&dir.join(epub_filename), epub_bytes).await?;
         if let Some((cf, cb)) = cover {
@@ -276,11 +237,11 @@ impl StorageService {
         Self::atomic_write(&dir.join("metadata.opf"), opf.to_xml().as_bytes()).await
     }
 
-    pub async fn update_book_metadata_and_maybe_rename(
+    pub(crate) async fn update_book_metadata_and_maybe_rename(
         &self,
         book: BookRef<'_>,
         opf: &OpfSidecar<'_>,
-    ) -> StorageResult<String> {
+    ) -> AppResult<String> {
         let cur_dir = book.storage_dir;
         let mut final_dir = cur_dir.to_string();
         let desired_base = format!("{}/{}", author_dir_name(opf.authors), book_dir_name(opf.title));
@@ -303,14 +264,14 @@ impl StorageService {
         Ok(final_dir)
     }
 
-    pub async fn replace_book_cover(
+    pub(crate) async fn replace_book_cover(
         &self,
         storage_dir: &str,
         old_cover: Option<&str>,
         new_cover_filename: &str,
         cover_bytes: &[u8],
         opf: &OpfSidecar<'_>,
-    ) -> StorageResult<()> {
+    ) -> AppResult<()> {
         let dir = self.books_dir.join(storage_dir);
         Self::atomic_write(&dir.join(new_cover_filename), cover_bytes).await?;
         Self::atomic_write(&dir.join("metadata.opf"), opf.to_xml().as_bytes()).await?;
@@ -320,7 +281,7 @@ impl StorageService {
         Ok(())
     }
 
-    pub async fn delete_book_bundle(&self, book: BookRef<'_>) -> StorageResult<()> {
+    pub async fn delete_book_bundle(&self, book: BookRef<'_>) -> AppResult<()> {
         if !book.storage_dir.is_empty() {
             let _ = tokio::fs::remove_dir_all(self.books_dir.join(book.storage_dir)).await;
             if let Some(author) = book.storage_dir.split('/').next() {
@@ -330,7 +291,6 @@ impl StorageService {
         self.manifest_cache.lock().unwrap().remove(book.id);
         self.preflight_cache.lock().unwrap().remove(book.id);
         self.translation_cache.lock().unwrap().retain(|(id, _), _| id != book.id);
-        self.chapter_count_cache.lock().unwrap().retain(|(id, _), _| id != book.id);
         self.translation_locks.lock().unwrap().retain(|(id, _), _| id != book.id);
         Ok(())
     }
@@ -339,12 +299,12 @@ impl StorageService {
         self.books_dir.join(book.storage_dir).join(book.epub_filename)
     }
 
-    pub async fn read_book_epub_bytes(&self, book: BookRef<'_>) -> StorageResult<Vec<u8>> {
+    pub async fn read_book_epub_bytes(&self, book: BookRef<'_>) -> AppResult<Vec<u8>> {
         Ok(tokio::fs::read(self.epub_file_path(book)).await?)
     }
 
-    pub async fn read_book_cover_bytes(&self, book: BookRef<'_>) -> StorageResult<(Vec<u8>, String)> {
-        let name = book.cover_filename.ok_or(StorageError::NotFound)?.to_string();
+    pub async fn read_book_cover_bytes(&self, book: BookRef<'_>) -> AppResult<(Vec<u8>, String)> {
+        let name = book.cover_filename.ok_or_else(|| AppError::NotFound("文件不存在".into()))?.to_string();
         let bytes = tokio::fs::read(self.books_dir.join(book.storage_dir).join(&name)).await?;
         Ok((bytes, name))
     }
@@ -353,7 +313,7 @@ impl StorageService {
     // Cached Manifest/Preflight & Direct On-Demand Chapter/Asset Reading
     // ========================================================================
 
-    async fn with_epub_path<T, F>(&self, book: BookRef<'_>, f: F) -> StorageResult<T>
+    async fn with_epub_path<T, F>(&self, book: BookRef<'_>, f: F) -> AppResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&Path) -> Result<T, EpubError> + Send + 'static,
@@ -361,11 +321,11 @@ impl StorageService {
         let path = self.epub_file_path(book);
         tokio::task::spawn_blocking(move || f(&path))
             .await
-            .map_err(|e| StorageError::Io(format!("读取电子书任务异常: {e}")))?
-            .map_err(StorageError::from)
+            .map_err(|e| AppError::internal(format!("读取电子书任务异常: {e}")))?
+            .map_err(AppError::from)
     }
 
-    pub async fn get_manifest(&self, book: BookRef<'_>) -> StorageResult<Arc<BookManifest>> {
+    pub async fn get_manifest(&self, book: BookRef<'_>) -> AppResult<Arc<BookManifest>> {
         if let Some(hit) = self.manifest_cache.lock().unwrap().get(book.id).cloned() {
             return Ok(hit);
         }
@@ -376,7 +336,7 @@ impl StorageService {
         Ok(arc)
     }
 
-    pub async fn get_preflight(&self, book: BookRef<'_>) -> StorageResult<Arc<BookPreflight>> {
+    pub async fn get_preflight(&self, book: BookRef<'_>) -> AppResult<Arc<BookPreflight>> {
         if let Some(hit) = self.preflight_cache.lock().unwrap().get(book.id).cloned() {
             return Ok(hit);
         }
@@ -387,18 +347,18 @@ impl StorageService {
         Ok(arc)
     }
 
-    pub async fn read_chapter_content(&self, book: BookRef<'_>, raw_href: &str) -> StorageResult<ChapterContent> {
+    pub async fn read_chapter_content(&self, book: BookRef<'_>, raw_href: &str) -> AppResult<ChapterContent> {
         let manifest = self.get_manifest(book).await?;
         let (spine, book_id, href) = (manifest.spine.clone(), book.id.to_string(), raw_href.to_string());
         self.with_epub_path(book, move |p| epub::read_chapter(p, &spine, &book_id, &href)).await
     }
 
-    pub async fn read_chapter_blocks(&self, book: BookRef<'_>, raw_href: &str) -> StorageResult<Vec<TranslatableBlock>> {
+    pub async fn read_chapter_blocks(&self, book: BookRef<'_>, raw_href: &str) -> AppResult<Vec<TranslatableBlock>> {
         let href = raw_href.to_string();
         self.with_epub_path(book, move |p| epub::read_chapter_blocks(p, &href)).await
     }
 
-    pub async fn read_book_asset(&self, book: BookRef<'_>, raw_asset_path: &str) -> StorageResult<(Vec<u8>, String)> {
+    pub async fn read_book_asset(&self, book: BookRef<'_>, raw_asset_path: &str) -> AppResult<(Vec<u8>, String)> {
         let asset = raw_asset_path.to_string();
         self.with_epub_path(book, move |p| epub::read_asset(p, &asset)).await
     }
@@ -412,7 +372,7 @@ impl StorageService {
         storage_dir: &str,
         lang: &str,
         doc: &BookTranslationDoc,
-    ) -> StorageResult<Option<DiskFileStamp>> {
+    ) -> AppResult<Option<DiskFileStamp>> {
         let path = self.books_tr_path(storage_dir, lang);
         if doc.is_empty() {
             Self::remove_if_exists(&path).await?;
@@ -421,27 +381,25 @@ impl StorageService {
             }
             Ok(None)
         } else {
-            let bytes = serde_json::to_vec_pretty(doc).map_err(|e| StorageError::Io(e.to_string()))?;
+            let bytes = serde_json::to_vec_pretty(doc).map_err(|e| AppError::internal(e.to_string()))?;
             Self::atomic_write(&path, &bytes).await?;
             Ok(disk_file_stamp(&path))
         }
     }
 
-    async fn read_tr_doc_from_disk(path: &Path) -> StorageResult<Option<BookTranslationDoc>> {
+    async fn read_tr_doc_from_disk(path: &Path) -> AppResult<Option<BookTranslationDoc>> {
         match tokio::fs::read(path).await {
             Ok(raw) => serde_json::from_slice::<BookTranslationDoc>(&raw)
                 .map(Some)
-                .map_err(|e| StorageError::Io(format!("解析译文文件失败 ({}): {e}", path.display()))),
+                .map_err(|e| AppError::internal(format!("解析译文文件失败 ({}): {e}", path.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StorageError::from(e)),
+            Err(e) => Err(AppError::from(e)),
         }
     }
 
     fn cache_tr_doc(&self, key: TranslationKey, stamp: Option<DiskFileStamp>, doc: Option<Arc<BookTranslationDoc>>) {
         match (stamp, doc) {
             (Some(s), Some(arc)) => {
-                let cnt = arc.cached_chapters_count();
-                self.chapter_count_cache.lock().unwrap().insert(key.clone(), (s, cnt));
                 let mut g = self.translation_cache.lock().unwrap();
                 if g.len() >= MAX_CACHED_META && !g.contains_key(&key) {
                     g.clear();
@@ -450,32 +408,20 @@ impl StorageService {
             }
             _ => {
                 self.translation_cache.lock().unwrap().remove(&key);
-                self.chapter_count_cache.lock().unwrap().remove(&key);
             }
         }
     }
 
-    pub async fn cached_chapters_count(&self, book: BookRef<'_>, lang: &str) -> StorageResult<usize> {
-        let books_path = self.books_tr_path(book.storage_dir, lang);
-        let Some(stamp) = disk_file_stamp(&books_path) else { return Ok(0) };
-        let key = (book.id.to_string(), lang.to_string());
-        if let Some(&(s, cnt)) = self.chapter_count_cache.lock().unwrap().get(&key)
-            && s == stamp
-        {
-            return Ok(cnt);
-        }
-        let Some(doc) = Self::read_tr_doc_from_disk(&books_path).await? else { return Ok(0) };
-        let cnt = doc.cached_chapters_count();
-        self.chapter_count_cache.lock().unwrap().insert(key, (stamp, cnt));
-        Ok(cnt)
+    pub async fn cached_chapters_count(&self, book: BookRef<'_>, lang: &str) -> AppResult<usize> {
+        Ok(self.load_translation_doc(book, lang).await?.cached_chapters_count())
     }
 
-    pub async fn load_translation_doc(&self, book: BookRef<'_>, lang: &str) -> StorageResult<Arc<BookTranslationDoc>> {
+    pub async fn load_translation_doc(&self, book: BookRef<'_>, lang: &str) -> AppResult<Arc<BookTranslationDoc>> {
         let key = (book.id.to_string(), lang.to_string());
         let books_path = self.books_tr_path(book.storage_dir, lang);
         let Some(stamp) = disk_file_stamp(&books_path) else {
             self.cache_tr_doc(key, None, None);
-            return Ok(empty_translation_doc());
+            return Ok(Arc::default());
         };
 
         if let Some((s, doc)) = self.translation_cache.lock().unwrap().get(&key).cloned()
@@ -486,18 +432,19 @@ impl StorageService {
 
         let Some(doc) = Self::read_tr_doc_from_disk(&books_path).await? else {
             self.cache_tr_doc(key, None, None);
-            return Ok(empty_translation_doc());
+            return Ok(Arc::default());
         };
         let arc = Arc::new(doc);
         self.cache_tr_doc(key, Some(stamp), Some(Arc::clone(&arc)));
         Ok(arc)
     }
 
-    pub async fn mutate_translation_doc<F, R, E>(&self, book: BookRef<'_>, lang: &str, mutate: F) -> Result<R, E>
-    where
-        F: FnOnce(&mut BookTranslationDoc) -> Result<R, E>,
-        E: From<StorageError>,
-    {
+    pub async fn mutate_translation_doc<R>(
+        &self,
+        book: BookRef<'_>,
+        lang: &str,
+        mutate: impl FnOnce(&mut BookTranslationDoc) -> AppResult<R>,
+    ) -> AppResult<R> {
         let lock = self.translation_lock(book.id, lang);
         let _guard = lock.lock().await;
 
@@ -515,7 +462,7 @@ impl StorageService {
         spine_href: &str,
         lang: &str,
         blocks: &[StoredBlock],
-    ) -> StorageResult<()> {
+    ) -> AppResult<()> {
         if blocks.is_empty() {
             return Ok(());
         }

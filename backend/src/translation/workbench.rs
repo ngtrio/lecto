@@ -7,9 +7,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AdminUser;
+use crate::db::load_book;
 use crate::epub::normalize_rel_href;
 use crate::error::{AppError, AppResult};
-use crate::library::load_book;
 use crate::llm::{load_ai_workbench_meta, require_global_ai_config, resolve_target_lang, translate_batch};
 use crate::state::AppState;
 use crate::storage::StoredBlock;
@@ -71,18 +71,24 @@ pub struct RetryBlockRequest {
     pub block_index: i32,
 }
 
+enum BlockState<'a> {
+    Translated,
+    Failed(&'a str),
+    Pending,
+}
+
 fn classify_block<'a>(
     idx: i32,
     hash: &str,
     cached_hash: Option<&str>,
     failed: Option<&'a HashMap<i32, String>>,
-) -> (&'static str, Option<&'a str>) {
+) -> BlockState<'a> {
     if cached_hash == Some(hash) {
-        ("translated", None)
+        BlockState::Translated
     } else if let Some(r) = failed.and_then(|m| m.get(&idx)) {
-        ("failed", Some(r.as_str()))
+        BlockState::Failed(r.as_str())
     } else {
-        ("pending", None)
+        BlockState::Pending
     }
 }
 
@@ -96,17 +102,7 @@ pub async fn get_book_translation_workbench(
     let preflight = state.storage.get_preflight(book.as_ref()).await?;
     let (same_language, estimated_tokens) = preflight.eval_target(&target_lang);
 
-    let (failed_reasons, active_job) = match state
-        .translation
-        .0
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|s| s.job.book_id == book.id)
-    {
-        Some(s) => (s.failed_blocks.clone(), Some(s.job.clone())),
-        None => (HashMap::new(), None),
-    };
+    let (failed_reasons, active_job) = state.translation.book_snapshot(&book.id);
     let job_running_href = active_job
         .as_ref()
         .filter(|j| j.status == "running")
@@ -119,7 +115,7 @@ pub async fn get_book_translation_workbench(
         (Vec::with_capacity(preflight.chapters.len()), 0, 0, 0, 0, 0);
 
     for ch in &preflight.chapters {
-        if ch.auto_skip || ch.block_hashes.is_empty() {
+        if ch.skip_reason.is_some() || ch.block_hashes.is_empty() {
             chapters.push(AdminWorkbenchChapterDto {
                 spine_href: ch.spine_href.clone(), title: ch.title.clone(), auto_skip: true, skip_reason: ch.skip_reason.clone(),
                 status: "skip".into(), total_blocks: 0, completed_blocks: 0, failed_blocks: 0,
@@ -131,10 +127,10 @@ pub async fn get_book_translation_workbench(
         let (mut done, mut fail) = (0, 0);
         for (i, hash) in ch.block_hashes.iter().enumerate() {
             let idx = i as i32;
-            match classify_block(idx, hash, cached.get(&idx).map(|c| c.h.as_str()), failed).0 {
-                "translated" => done += 1,
-                "failed" => fail += 1,
-                _ => {}
+            match classify_block(idx, hash, cached.get(&idx).map(|c| c.h.as_str()), failed) {
+                BlockState::Translated => done += 1,
+                BlockState::Failed(_) => fail += 1,
+                BlockState::Pending => {}
             }
         }
         let ch_total = ch.block_hashes.len() as i32;
@@ -189,28 +185,24 @@ pub async fn get_chapter_proof(
     let source_blocks = state.storage.read_chapter_blocks(book.as_ref(), &spine_href).await?;
     let doc = state.storage.load_translation_doc(book.as_ref(), &target_lang).await?;
     let cached_map = chapter_block_map(&doc, &spine_href);
-    let failed = state
-        .translation
-        .0
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|s| s.job.book_id == book.id)
-        .and_then(|s| s.failed_blocks.get(&spine_href))
-        .cloned();
+    let failed = state.translation.book_snapshot(&book.id).0.remove(&spine_href);
 
     let paragraphs = source_blocks
         .into_iter()
         .map(|sb| {
             let cached_entry = cached_map.get(&sb.block_index);
-            let (st, err) = classify_block(sb.block_index, &sb.source_hash, cached_entry.map(|c| c.h.as_str()), failed.as_ref());
-            let translated = (st == "translated").then(|| cached_entry.unwrap().t.clone());
+            let (status, translated, error_reason) =
+                match classify_block(sb.block_index, &sb.source_hash, cached_entry.map(|c| c.h.as_str()), failed.as_ref()) {
+                    BlockState::Translated => ("translated", Some(cached_entry.unwrap().t.clone()), None),
+                    BlockState::Failed(err) => ("failed", None, Some(err.to_string())),
+                    BlockState::Pending => ("pending", None, None),
+                };
             AdminProofParagraphDto {
                 block_index: sb.block_index,
                 source: sb.text,
                 translated,
-                status: st.into(),
-                error_reason: err.map(str::to_string),
+                status: status.into(),
+                error_reason,
             }
         })
         .collect();
@@ -253,11 +245,7 @@ pub async fn retry_chapter_block(
     if let Some(text) = outcome.translated.get(&target.block_index) {
         let block = StoredBlock { i: target.block_index, h: target.source_hash.clone(), t: text.clone() };
         state.storage.upsert_chapter_blocks(book.as_ref(), &spine_href, &cfg.target_lang, &[block]).await?;
-        if let Some(s) = state.translation.0.lock().unwrap().as_mut().filter(|s| s.job.book_id == book.id)
-            && let Some(fm) = s.failed_blocks.get_mut(&spine_href)
-        {
-            fm.remove(&target.block_index);
-        }
+        state.translation.record_block_retry(&book.id, &spine_href, target.block_index, None);
         return Ok(Json(AdminProofParagraphDto {
             block_index: target.block_index, source: target.text.clone(), translated: Some(text.clone()),
             status: "translated".into(), error_reason: None,
@@ -265,9 +253,7 @@ pub async fn retry_chapter_block(
     }
 
     let reason = outcome.failed.first().map_or_else(|| "模型未返回有效译文".into(), |f| f.reason.clone());
-    if let Some(s) = state.translation.0.lock().unwrap().as_mut().filter(|s| s.job.book_id == book.id) {
-        s.failed_blocks.entry(spine_href).or_default().insert(target.block_index, reason.clone());
-    }
+    state.translation.record_block_retry(&book.id, &spine_href, target.block_index, Some(&reason));
     Ok(Json(AdminProofParagraphDto {
         block_index: target.block_index, source: target.text.clone(), translated: None,
         status: "failed".into(), error_reason: Some(reason),

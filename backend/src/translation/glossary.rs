@@ -7,9 +7,9 @@ use axum::Json;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{AdminUser, AuthUser, OkResponse};
-use crate::error::{AppError, AppResult};
-use crate::library::{load_book, BookRow};
+use crate::auth::{AdminUser, AuthUser};
+use crate::db::{load_book, BookRow};
+use crate::error::{AppError, AppResult, OkResponse};
 use crate::llm::{parse_glossary_extraction_output, require_global_ai_config, resolve_target_lang};
 use crate::state::AppState;
 use crate::storage::GlossaryEntry;
@@ -150,7 +150,7 @@ pub async fn extract_book_glossary(
     let preflight = state.storage.get_preflight(book.as_ref()).await?;
 
     let mut excerpt = String::new();
-    for c in preflight.chapters.iter().filter(|c| !c.auto_skip) {
+    for c in preflight.chapters.iter().filter(|c| c.skip_reason.is_none()) {
         if excerpt.len() >= 12_000 { break; }
         if let Ok(blocks) = state.storage.read_chapter_blocks(book.as_ref(), &c.spine_href).await {
             for b in blocks {
@@ -178,7 +178,6 @@ pub async fn extract_book_glossary(
                         glossary.push(term);
                     }
                 }
-                glossary.sort_by(|a, b| a.source_term.cmp(&b.source_term));
                 Ok(glossary.clone())
             })
             .await?;

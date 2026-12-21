@@ -190,7 +190,7 @@ async fn storage_collision_rename_and_direct_atomic_translation_persistence() {
     assert_eq!(glossary.as_array().unwrap().len(), 1);
 
     // 3. Direct atomic persistence into `books/<Author>/<Title>/translations/<lang>.json`
-    let book2 = lecto_backend::library::load_book(&c.state.db, &id2).await.unwrap();
+    let book2 = lecto_backend::db::load_book(&c.state.db, &id2).await.unwrap();
     let bref2 = book2.as_ref();
     let tr_file = books_dir.join(bref2.storage_dir).join("translations/zh-CN.json");
 

@@ -1,15 +1,15 @@
-pub mod auth;
+mod auth;
 pub mod config;
 pub mod db;
 pub mod epub;
 pub mod error;
-pub mod library;
-pub mod llm;
-pub mod reader;
+mod library;
+mod llm;
+mod reader;
 pub mod state;
 pub mod storage;
-pub mod translation;
-pub mod web_assets;
+mod translation;
+mod web_assets;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};

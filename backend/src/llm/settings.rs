@@ -20,7 +20,7 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 const ENC_PREFIX: &str = "v1:";
-pub const DEFAULT_TARGET_LANG: &str = "zh-CN";
+const DEFAULT_TARGET_LANG: &str = "zh-CN";
 
 fn normalize_lang(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -42,7 +42,7 @@ fn aes_cipher(master_secret: &[u8; 32]) -> AppResult<Aes256Gcm> {
     Aes256Gcm::new_from_slice(&h.finalize()).map_err(|e| AppError::internal(format!("初始化 AES-GCM 失败: {e}")))
 }
 
-pub fn encrypt_api_key(master_secret: &[u8; 32], plaintext: &str) -> AppResult<String> {
+fn encrypt_api_key(master_secret: &[u8; 32], plaintext: &str) -> AppResult<String> {
     let trimmed = plaintext.trim();
     if trimmed.is_empty() { return Ok(String::new()); }
     let mut nonce = [0u8; 12];
@@ -56,7 +56,7 @@ pub fn encrypt_api_key(master_secret: &[u8; 32], plaintext: &str) -> AppResult<S
     Ok(format!("{ENC_PREFIX}{}", B64.encode(payload)))
 }
 
-pub fn decrypt_api_key(master_secret: &[u8; 32], stored: &str) -> AppResult<String> {
+fn decrypt_api_key(master_secret: &[u8; 32], stored: &str) -> AppResult<String> {
     let trimmed = stored.trim();
     if trimmed.is_empty() { return Ok(String::new()); }
     let encoded = trimmed.strip_prefix(ENC_PREFIX).ok_or_else(|| AppError::internal("不支持的 API Key 密文格式"))?;
@@ -69,7 +69,7 @@ pub fn decrypt_api_key(master_secret: &[u8; 32], stored: &str) -> AppResult<Stri
     String::from_utf8(plain).map_err(|e| AppError::internal(format!("API Key 非 UTF-8: {e}")))
 }
 
-pub fn mask_api_key(plaintext: &str) -> String {
+fn mask_api_key(plaintext: &str) -> String {
     let chars: Vec<char> = plaintext.trim().chars().collect();
     match chars.len() {
         0 => String::new(),
@@ -106,7 +106,7 @@ async fn load_global_ai_row(db: &DbPool) -> AppResult<Option<AiConfigRow>> {
     Ok(sqlx::query_as("SELECT * FROM ai_configs LIMIT 1").fetch_optional(db).await?)
 }
 
-pub async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> AppResult<Option<ResolvedAiConfig>> {
+async fn resolve_global_ai_config(db: &DbPool, secret_key: &[u8; 32]) -> AppResult<Option<ResolvedAiConfig>> {
     let Some(m) = load_global_ai_row(db).await? else { return Ok(None) };
     let api_key = decrypt_api_key(secret_key, &m.api_key_encrypted)?;
     let lookup_model = non_empty_trimmed(m.lookup_model.as_deref()).unwrap_or_else(|| m.translate_model.clone());
@@ -194,7 +194,7 @@ pub struct AiConfigPatch {
     pub system_prompt: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct TestAiConfigRequest {
     pub base_url: Option<String>,
     pub api_key: Option<String>,

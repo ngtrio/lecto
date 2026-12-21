@@ -10,65 +10,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::auth::{AdminUser, AuthUser, OkResponse};
-use crate::db::{ensure_book_exists, DbPool};
+use crate::auth::{AdminUser, AuthUser};
+use crate::db::{load_book, BookRow};
 use crate::epub::{self, compute_sha256, TocItem};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, OkResponse};
 use crate::llm::resolve_target_lang;
 use crate::state::AppState;
-use crate::storage::{epub_file_name, BookRef, OpfSidecar};
+use crate::storage::epub_file_name;
 use crate::translation::TranslationJobDto;
-
-#[derive(Debug, Clone, FromRow)]
-pub struct BookRow {
-    pub id: String,
-    pub storage_dir: String,
-    pub epub_filename: String,
-    pub cover_filename: Option<String>,
-    pub original_filename: String,
-    pub file_size: i64,
-    pub title: String,
-    pub authors: String,
-    pub language: String,
-    pub description: String,
-    pub publisher: String,
-    pub isbn: String,
-    pub chapter_count: i32,
-    pub created_at: DateTime<Utc>,
-}
-
-impl BookRow {
-    pub fn as_ref(&self) -> BookRef<'_> {
-        BookRef {
-            id: &self.id,
-            storage_dir: &self.storage_dir,
-            epub_filename: &self.epub_filename,
-            cover_filename: self.cover_filename.as_deref(),
-        }
-    }
-
-    pub fn opf_sidecar(&self) -> OpfSidecar<'_> {
-        OpfSidecar {
-            id: &self.id,
-            title: &self.title,
-            authors: &self.authors,
-            language: &self.language,
-            description: &self.description,
-            publisher: &self.publisher,
-            isbn: &self.isbn,
-            created_at: self.created_at,
-            cover_filename: self.cover_filename.as_deref(),
-        }
-    }
-}
-
-pub async fn load_book(db: &DbPool, id: &str) -> AppResult<BookRow> {
-    sqlx::query_as("SELECT * FROM books WHERE id = ?")
-        .bind(id)
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("书籍不存在".into()))
-}
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ReadingStateDto {
@@ -186,8 +135,9 @@ fn to_book_summary(
     active_translation_job: Option<TranslationJobDto>,
     reading_state: ReadingStateDto,
 ) -> BookSummaryDto {
+    let cover_url = state.storage.cover_version(b.as_ref()).map(|ver| format!("/api/v1/books/{}/cover?v={ver}", b.id));
     BookSummaryDto {
-        cover_url: state.storage.cover_url(b.as_ref()),
+        cover_url,
         cached_chapters_count,
         active_translation_job,
         state: reading_state,
@@ -486,7 +436,7 @@ pub async fn upsert_reading_state(
     Path(id): Path<String>,
     Json(req): Json<UpdateReadingStateRequest>,
 ) -> AppResult<Json<ReadingStateDto>> {
-    ensure_book_exists(&state.db, &id).await?;
+    load_book(&state.db, &id).await?;
     if let Some(st) = req.status.as_deref() && !matches!(st, "unread" | "reading" | "finished") {
         return Err(AppError::BadRequest("无效的阅读状态".into()));
     }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -19,12 +20,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::auth::{AuthUser, OkResponse};
-use crate::db::ensure_book_exists;
+use crate::auth::AuthUser;
+use crate::db::{load_book, BookRow};
 use crate::epub::{flatten_toc, BookManifest, ChapterContent, TocItem};
-use crate::error::{AppError, AppResult};
-use crate::library::{load_book, BookRow};
-use crate::llm::{require_global_ai_config, LlmError, LookupLlmRequest};
+use crate::error::{AppError, AppResult, OkResponse};
+use crate::llm::{require_global_ai_config, LlmError};
 use crate::state::AppState;
 
 const VALID_HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
@@ -186,9 +186,9 @@ pub async fn get_book_manifest(
     State(state): State<AppState>,
     AuthUser(_): AuthUser,
     Path(book_id): Path<String>,
-) -> AppResult<Json<BookManifest>> {
+) -> AppResult<Json<Arc<BookManifest>>> {
     let book = load_book(&state.db, &book_id).await?;
-    Ok(Json((*state.storage.get_manifest(book.as_ref()).await?).clone()))
+    Ok(Json(state.storage.get_manifest(book.as_ref()).await?))
 }
 
 pub async fn get_chapter_content(
@@ -229,7 +229,7 @@ pub async fn list_highlights(
     AuthUser(user): AuthUser,
     Path(book_id): Path<String>,
 ) -> AppResult<Json<Vec<HighlightDto>>> {
-    ensure_book_exists(&state.db, &book_id).await?;
+    load_book(&state.db, &book_id).await?;
     let rows: Vec<HighlightDto> = sqlx::query_as(
         "SELECT * FROM highlights WHERE user_id = ? AND book_id = ? ORDER BY created_at ASC",
     )
@@ -246,7 +246,7 @@ pub async fn create_highlight(
     Path(book_id): Path<String>,
     Json(req): Json<CreateHighlightRequest>,
 ) -> AppResult<Json<HighlightDto>> {
-    ensure_book_exists(&state.db, &book_id).await?;
+    load_book(&state.db, &book_id).await?;
     let spine_href = require_non_empty(&req.spine_href, "spine_href 不能为空")?;
     let anchor = require_non_empty(&req.anchor, "anchor 不能为空")?;
     let quoted_text = require_non_empty(&req.quoted_text, "高亮原文不能为空")?;
@@ -376,24 +376,17 @@ pub async fn lookup_selection_sse(
     Json(req): Json<LookupRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let book = load_book(&state.db, &book_id).await?;
-    let selected = req.selected_text.trim();
+    let selected = req.selected_text.trim().to_string();
     if selected.is_empty() { return Err(AppError::BadRequest("选中文本不能为空".into())); }
     let cfg = require_global_ai_config(&state.db, &state.config.secret_key).await?;
-
-    let is_sentence = selected.split_whitespace().count() > 4 || selected.chars().count() > 60;
-    let llm_req = LookupLlmRequest {
-        selected_text: selected.into(),
-        sentence_context: req.sentence_context.trim().into(),
-        book_title: book.title,
-        chapter_title: req.chapter_title.unwrap_or_default(),
-        target_lang: cfg.target_lang.clone(),
-        is_sentence,
-    };
+    let sentence_context = req.sentence_context.trim().to_string();
+    let chapter_title = req.chapter_title.unwrap_or_default();
 
     let llm = state.llm;
     let stream = async_stream::stream! {
-        match llm.stream_lookup(&cfg, llm_req).await {
-            Ok(mut deltas) => {
+        match llm.stream_lookup(&cfg, &selected, &sentence_context, &book.title, &chapter_title).await {
+            Ok(deltas) => {
+                tokio::pin!(deltas);
                 let mut full_text = String::new();
                 while let Some(item) = deltas.next().await {
                     match item {

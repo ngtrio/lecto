@@ -10,14 +10,14 @@ use crate::translation::TranslationRuntime;
 pub struct AppState {
     pub db: DbPool,
     pub storage: Arc<StorageService>,
-    pub llm: LlmClient,
-    pub config: AppConfig,
-    pub translation: Arc<TranslationRuntime>,
+    pub(crate) llm: LlmClient,
+    pub(crate) config: AppConfig,
+    pub(crate) translation: Arc<TranslationRuntime>,
 }
 
 impl AppState {
-    pub async fn init(db: DbPool, config: AppConfig) -> anyhow::Result<Self> {
-        let storage = StorageService::init(&config)?;
+    pub fn init(db: DbPool, config: AppConfig) -> anyhow::Result<Self> {
+        let storage = Arc::new(StorageService::init(&config)?);
         Ok(Self {
             db,
             storage,
