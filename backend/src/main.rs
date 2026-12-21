@@ -15,7 +15,7 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env()?;
     let db = init_db(&config.database_url).await?;
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
-    let state = AppState::new(db, config);
+    let state = AppState::init(db, config)?;
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Lecto server listening on http://{addr}");

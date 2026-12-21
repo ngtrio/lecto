@@ -12,7 +12,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use lecto_backend::epub::render::sanitize_and_annotate_chapter;
 use lecto_backend::epub::{extract_blocks_from_html, TranslatableBlock};
-use lecto_backend::storage::BlobKind;
+use lecto_backend::storage::BookTranslationDoc;
 use serde_json::{json, Value};
 
 use common::{build_multi_chapter_epub, extract_session_cookie, read_json, read_text, AppClient};
@@ -106,8 +106,8 @@ async fn handle_mock_chat(mock: Arc<MockLlm>, body: Value) -> axum::response::Re
     }
     if sys.contains("preparing a book glossary") {
         let mut out = String::new();
-        for line in user.lines().filter_map(|l| l.strip_prefix("- ")) {
-            if let Some(term) = line.split(" (count:").next() {
+        for term in ["Solis Basin", "Master Vaelen", "Mira"] {
+            if user.contains(term) {
                 out.push_str(&format!("<term source=\"{term}\" target=\"译名_{term}\" note=\"自动候选\"/>\n"));
             }
         }
@@ -221,7 +221,7 @@ impl TestHarness {
     }
 
     async fn upload(&self, filename: &str, bytes: &[u8]) -> String {
-        self.c.upload_epub(&self.admin_cookie, filename, bytes).await["results"][0]["book"]["id"].as_str().unwrap().into()
+        self.c.upload_epub(&self.admin_cookie, filename, bytes).await["results"][0]["id"].as_str().unwrap().into()
     }
 
     async fn configure_ai(&self, api_key: &str) {
@@ -387,8 +387,8 @@ async fn m3_glossary_extraction_partial_save_and_streaming_lookup() {
     let err_run = h.wait_for_job(&book_id, &["completed_with_errors"]).await;
     assert_eq!(err_run["failed_blocks_count"], 4);
     assert_eq!(h.mock_llm.translate_call_count(), 1);
-    let wb_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
-    assert_eq!(wb_err["proof"]["paragraphs"][0]["error_reason"], "HTTP 429: mock 429");
+    let proof_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    assert_eq!(proof_err["paragraphs"][0]["error_reason"], "HTTP 429: mock 429");
 
     // 2. Truncated + degenerated batch persists valid parsed blocks and marks the rest failed without retrying.
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id}))).await.status(), StatusCode::OK);
@@ -405,7 +405,12 @@ async fn m3_glossary_extraction_partial_save_and_streaming_lookup() {
     assert_eq!(done["failed_blocks_count"], 0);
     assert_eq!(h.mock_llm.translate_call_count(), 3);
 
-    // Contract 1: GET /chapters/translations returns just {"blocks": [...]} directly from SQLite
+    // Contract 1: GET /chapters/translations returns {"blocks": [...]} from `translations/zh-CN.json` (only glossary + chapters.{i,h,t})
+    let tr_file = h.c.data_dir().join("books/Clara Vance/Chronicles of Solis/translations/zh-CN.json");
+    let tr_val: Value = serde_json::from_slice(&std::fs::read(&tr_file).unwrap()).unwrap();
+    assert_eq!(tr_val.as_object().unwrap().len(), 2);
+    let blk0 = tr_val["chapters"]["text/ch01.xhtml"][0].as_object().unwrap();
+    assert!(blk0.len() == 3 && blk0.contains_key("i") && blk0.contains_key("h") && blk0.contains_key("t"));
     let calls_before = h.mock_llm.translate_call_count();
     let ch1 = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/translations?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
     assert_eq!(ch1.as_object().unwrap().len(), 1);
@@ -492,6 +497,7 @@ async fn m4_background_jobs_same_lang_guard_quota_circuit_break_checkpoint_resum
     let slow_id = h.upload("slow.epub", &epub2).await;
     h.mock_llm.set_behavior(MockBehavior { delay_ms: 120, ..Default::default() });
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": slow_id}))).await.status(), StatusCode::OK);
+    assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": en_book_id, "force_retranslate": true}))).await.status(), StatusCode::CONFLICT);
     let stopped = read_json(h.req(Method::POST, &format!("/api/v1/admin/translation-jobs/{slow_id}/stop"), &h.admin_cookie, None).await).await;
     assert_eq!((&stopped["status"], &stopped["pause_reason"]), (&json!("paused"), &json!("管理员手动停止")));
 }
@@ -549,28 +555,47 @@ async fn m5_admin_workbench_proof_target_chapters_single_job_and_contextual_retr
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id, "target_chapters": ["text/ch01.xhtml"]}))).await.status(), StatusCode::OK);
     let _ = h.wait_for_job(&book_id, &["completed"]).await;
 
-    let wb_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    let wb_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
     assert_eq!((&wb_p["status"], &wb_p["completed_chapters"], &wb_p["completed_blocks"]), (&json!("partial"), &json!(1), &json!(4)));
-    assert_eq!((&wb_p["proof"]["spine_href"], &wb_p["proof"]["total_blocks"], &wb_p["proof"]["completed_blocks"]), (&json!("text/ch01.xhtml"), &json!(4), &json!(4)));
+    assert!(wb_p.get("proof").is_none(), "workbench overview must not embed chapter proof HTML");
 
-    let wb_no_proof = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench?proof=false"), &h.admin_cookie, None).await).await;
-    assert!(wb_no_proof["proof"].is_null());
+    assert_eq!(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.member_cookie, None).await.status(), StatusCode::FORBIDDEN);
+    let proof_p = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/chapters/proof?href=text/ch01.xhtml"), &h.admin_cookie, None).await).await;
+    assert_eq!(proof_p["spine_href"], "text/ch01.xhtml");
+    assert_eq!(proof_p["paragraphs"].as_array().unwrap().len(), 4);
+    assert!(proof_p["paragraphs"].as_array().unwrap().iter().all(|p| p["status"] == "translated"));
 
     let retried = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":2}))).await).await;
     assert_eq!((&retried["block_index"], &retried["status"]), (&json!(2), &json!("translated")));
 
-    // Translate remaining ch02 -> 1 book = 1 job
+    // Single-block retry failure & recovery must stay synchronized with `active_job.failed_blocks_count` and job status
+    h.mock_llm.set_behavior(MockBehavior { degenerate_once_remaining: 1, ..Default::default() });
+    let failed_retry = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":1}))).await).await;
+    assert_eq!(failed_retry["status"], "failed");
+    let wb_err = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
+    assert_eq!((&wb_err["active_job"]["status"], &wb_err["active_job"]["failed_blocks_count"]), (&json!("completed_with_errors"), &json!(1)));
+
+    let fixed_retry = read_json(h.req(Method::POST, &format!("/api/v1/admin/books/{book_id}/chapters/retry-block"), &h.admin_cookie, Some(json!({"spine_href":"text/ch01.xhtml","block_index":1}))).await).await;
+    assert_eq!(fixed_retry["status"], "translated");
+    let wb_fixed = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
+    assert_eq!((&wb_fixed["active_job"]["status"], &wb_fixed["active_job"]["failed_blocks_count"]), (&json!("completed"), &json!(0)));
+
+    // Translate remaining ch02 -> 1 book = 1 in-memory job slot (no SQLite `translation_jobs` table)
     assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id, "target_chapters": ["text/ch02.xhtml"]}))).await.status(), StatusCode::OK);
-    let _ = h.wait_for_job(&book_id, &["completed"]).await;
-    let job_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM translation_jobs WHERE book_id = ?").bind(&book_id).fetch_one(&h.c.state.db).await.unwrap();
-    assert_eq!(job_cnt, 1);
+    let fin_job = h.wait_for_job(&book_id, &["completed"]).await;
+    assert_eq!((&fin_job["total_chapters"], &fin_job["completed_chapters"]), (&json!(1), &json!(1)));
 
     let wb_r = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
     assert_eq!((&wb_r["status"], &wb_r["completed_blocks"]), (&json!("ready"), &json!(7)));
 
-    // Stale source_hash surfaces as missing & incremental fill translates only 1 block
-    sqlx::query("UPDATE chapter_translations SET source_hash = 'stale_old_hash00' WHERE book_id = ? AND spine_href = 'text/ch01.xhtml' AND block_index = 1")
-        .bind(&book_id).execute(&h.c.state.db).await.unwrap();
+    // Stale source_hash in `translations/zh-CN.json` surfaces as missing & incremental fill translates only 1 block
+    let tr_path = h.c.data_dir().join("books/Clara Vance/Workbench Novel/translations/zh-CN.json");
+    let mut tr_doc: BookTranslationDoc = serde_json::from_slice(&std::fs::read(&tr_path).unwrap()).unwrap();
+    tr_doc.chapters.get_mut("text/ch01.xhtml").unwrap().iter_mut().find(|b| b.i == 1).unwrap().h = "stale_old_hash00".into();
+    let tmp_tr = tr_path.with_extension("json.tmp");
+    std::fs::write(&tmp_tr, serde_json::to_vec_pretty(&tr_doc).unwrap()).unwrap();
+    std::fs::rename(&tmp_tr, &tr_path).unwrap();
+
     let wb_s = read_json(h.req(Method::GET, &format!("/api/v1/admin/books/{book_id}/translation-workbench"), &h.admin_cookie, None).await).await;
     assert_eq!(wb_s["completed_blocks"], 6);
 
@@ -593,12 +618,11 @@ async fn m5_admin_workbench_proof_target_chapters_single_job_and_contextual_retr
     let _ = h.wait_for_job(&book_id, &["completed"]).await;
     assert!(h.mock_llm.translate_call_count() > calls_before_force);
 
-    // Chapter translations remain pure-DB even if underlying EPUB blob is absent
-    let sha: String = sqlx::query_scalar("SELECT sha256 FROM books WHERE id = ?").bind(&book_id).fetch_one(&h.c.state.db).await.unwrap();
-    h.c.state.storage.delete(BlobKind::Book, &format!("{sha}.epub")).await.unwrap();
+    // Chapter translations remain served from `translations/zh-CN.json` even if underlying EPUB file is absent
+    std::fs::remove_file(h.c.data_dir().join("books/Clara Vance/Workbench Novel/Workbench Novel.epub")).unwrap();
     assert_eq!(h.req(Method::GET, &format!("/api/v1/books/{book_id}/file"), &h.member_cookie, None).await.status(), StatusCode::NOT_FOUND);
-    let tr_db = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/translations?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
-    assert_eq!(tr_db["blocks"].as_array().unwrap().len(), 4);
+    let tr_sidecar = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/translations?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
+    assert_eq!(tr_sidecar["blocks"].as_array().unwrap().len(), 4);
 }
 
 #[tokio::test]

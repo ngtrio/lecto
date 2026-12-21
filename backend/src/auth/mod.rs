@@ -13,7 +13,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::db::DbPool;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, OkResponse};
 use crate::state::AppState;
 
 const SESSION_COOKIE_NAME: &str = "lecto_session";
@@ -26,11 +26,11 @@ pub struct UserDto {
     pub username: String,
     pub display_name: String,
     #[serde(skip)]
-    pub password_hash: String,
+    password_hash: String,
     pub role: String,
     pub is_active: bool,
     #[serde(skip)]
-    pub reader_prefs_json: String,
+    reader_prefs_json: String,
     pub created_at: DateTime<Utc>,
 }
 
@@ -126,11 +126,6 @@ pub struct InviteResponse {
 #[derive(Debug, Serialize)]
 pub struct InviteCheckResponse {
     pub valid: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OkResponse {
-    pub ok: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -252,7 +247,9 @@ async fn insert_user(
 
 async fn create_session_cookie(state: &AppState, jar: CookieJar, user_id: &str) -> AppResult<CookieJar> {
     let raw_token = generate_random_token();
-    let expires_at = Utc::now() + Duration::days(SESSION_TTL_DAYS);
+    let now = Utc::now();
+    let expires_at = now + Duration::days(SESSION_TTL_DAYS);
+    let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?").bind(now).execute(&state.db).await;
 
     sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
         .bind(hash_token(&raw_token)).bind(user_id).bind(expires_at)
@@ -269,18 +266,13 @@ async fn create_session_cookie(state: &AppState, jar: CookieJar, user_id: &str) 
 }
 
 async fn lookup_session_user(db: &DbPool, raw_token: &str) -> AppResult<Option<UserDto>> {
-    let token_hash = hash_token(raw_token);
-    let now = Utc::now();
-    let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ? AND expires_at <= ?")
-        .bind(&token_hash).bind(now)
-        .execute(db)
-        .await;
     Ok(sqlx::query_as(
         "SELECT u.id, u.username, u.display_name, u.password_hash, u.role, u.is_active, u.reader_prefs_json, u.created_at
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = ? AND s.expires_at > ?",
     )
-    .bind(&token_hash).bind(now)
+    .bind(hash_token(raw_token))
+    .bind(Utc::now())
     .fetch_optional(db)
     .await?)
 }
@@ -440,16 +432,20 @@ pub async fn update_user(
 pub async fn create_invite(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<InviteResponse>> {
     let token = generate_random_token();
     let now = Utc::now();
-    let mut invites = state.invites.lock().unwrap();
-    invites.retain(|_, exp| *exp > now);
-    invites.insert(hash_token(&token), now + Duration::days(INVITE_TTL_DAYS));
+    let _ = sqlx::query("DELETE FROM invites WHERE expires_at <= ?").bind(now).execute(&state.db).await;
+    sqlx::query("INSERT INTO invites (token_hash, expires_at) VALUES (?, ?)")
+        .bind(hash_token(&token)).bind(now + Duration::days(INVITE_TTL_DAYS))
+        .execute(&state.db)
+        .await?;
     Ok(Json(InviteResponse { token }))
 }
 
 pub async fn check_invite(State(state): State<AppState>, Path(token): Path<String>) -> AppResult<Json<InviteCheckResponse>> {
-    let now = Utc::now();
-    let valid = state.invites.lock().unwrap().get(&hash_token(&token)).is_some_and(|&exp| exp > now);
-    Ok(Json(InviteCheckResponse { valid }))
+    let valid: Option<i64> = sqlx::query_scalar("SELECT 1 FROM invites WHERE token_hash = ? AND expires_at > ?")
+        .bind(hash_token(&token)).bind(Utc::now())
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(Json(InviteCheckResponse { valid: valid.is_some() }))
 }
 
 pub async fn accept_invite(
@@ -460,25 +456,21 @@ pub async fn accept_invite(
 ) -> AppResult<(CookieJar, Json<UserDto>)> {
     let token_hash = hash_token(&token);
     let now = Utc::now();
-    let expires_at = {
-        let mut invites = state.invites.lock().unwrap();
-        let Some(&exp) = invites.get(&token_hash) else {
-            return Err(AppError::NotFound("邀请链接无效或已过期".into()));
-        };
-        if exp <= now {
-            invites.remove(&token_hash);
+    let exp: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT expires_at FROM invites WHERE token_hash = ?")
+        .bind(&token_hash)
+        .fetch_optional(&state.db)
+        .await?;
+    match exp {
+        None => return Err(AppError::NotFound("邀请链接无效或已过期".into())),
+        Some(e) if e <= now => {
+            let _ = sqlx::query("DELETE FROM invites WHERE token_hash = ?").bind(&token_hash).execute(&state.db).await;
             return Err(AppError::BadRequest("邀请链接已被使用或已过期".into()));
         }
-        invites.remove(&token_hash).unwrap()
-    };
+        Some(_) => {}
+    }
 
-    let user = match insert_user(&state.db, &req.username, &req.display_name, &req.password, "member", "该用户名已被占用").await {
-        Ok(u) => u,
-        Err(e) => {
-            state.invites.lock().unwrap().insert(token_hash, expires_at);
-            return Err(e);
-        }
-    };
+    let user = insert_user(&state.db, &req.username, &req.display_name, &req.password, "member", "该用户名已被占用").await?;
+    let _ = sqlx::query("DELETE FROM invites WHERE token_hash = ?").bind(&token_hash).execute(&state.db).await;
     let jar = create_session_cookie(&state, jar, &user.id).await?;
     Ok((jar, Json(user)))
 }

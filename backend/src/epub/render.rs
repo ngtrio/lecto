@@ -4,13 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-use scraper::{ElementRef, Html, Node, Selector};
+use scraper::{ElementRef, Html, Node};
 use serde::Serialize;
 
 use super::{
-    chapter_root, collect_blocks, dir_prefix, has_semantic, is_cjk, is_dropped_subtree_tag,
-    is_hidden_element, is_pagebreak_element, join_rel_href, normalize_rel_href, normalize_whitespace,
-    TranslatableBlock,
+    chapter_root, collect_blocks, dir_prefix, escape_xml_into, has_semantic, is_cjk,
+    is_dropped_subtree_tag, is_hidden_element, is_pagebreak_element, join_rel_href,
+    normalize_rel_href, normalize_whitespace, TranslatableBlock,
 };
 
 /// Percent-encode path segments inside `/api/v1/books/{id}/assets/{*path}` while keeping `/` intact.
@@ -71,7 +71,7 @@ pub struct ChapterContent {
 
 /// Allowed static asset MIME prefixes/types served via `/api/v1/books/{id}/assets/*path`.
 /// Never serves HTML, XHTML, JS, or CSS directly to prevent same-origin script execution.
-pub fn is_safe_asset_mime(mime: &str) -> bool {
+pub(super) fn is_safe_asset_mime(mime: &str) -> bool {
     let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     base.starts_with("image/")
         || base.starts_with("font/")
@@ -99,7 +99,7 @@ fn encode_asset_url(book_id: &str, opf_rel_path: &str) -> String {
     format!("/api/v1/books/{book_id}/assets/{encoded_path}")
 }
 
-fn normalize_print_page_label(raw: &str) -> Option<String> {
+pub(super) fn normalize_print_page_label(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     for prefix in ["page", "Page", "PAGE", "p.", "P.", "p ", "P "] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -108,17 +108,6 @@ fn normalize_print_page_label(raw: &str) -> Option<String> {
         }
     }
     (!s.is_empty()).then(|| s.to_string())
-}
-
-pub fn parse_nav_print_page_total(nav_html: &str) -> Option<String> {
-    let doc = Html::parse_document(nav_html);
-    let page_nav = doc
-        .select(&Selector::parse("nav").unwrap())
-        .find(|n| has_semantic(n, &["page-list"], &["doc-pagelist"]))?;
-    page_nav
-        .select(&Selector::parse("a").unwrap())
-        .filter_map(|a| normalize_print_page_label(&normalize_whitespace(&a.text().collect::<String>())))
-        .last()
 }
 
 /// Counts readable units per block (CJK chars vs Latin words) matching reader speed estimation.
@@ -352,7 +341,7 @@ fn rewrite_image_src(raw: &str, ctx: &SanitizeCtx<'_, '_>) -> Option<String> {
 fn serialize_children<'doc>(parent: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, ns: ForeignNs) {
     for child in parent.children() {
         match child.value() {
-            Node::Text(t) => escape_html(t, out),
+            Node::Text(t) => escape_xml_into(t, out),
             Node::Element(_) => {
                 if let Some(el) = ElementRef::wrap(child) {
                     serialize_element(el, ctx, out, ns);
@@ -545,21 +534,8 @@ fn write_attr(name: &str, val: &str, out: &mut String) {
     out.push(' ');
     out.push_str(name);
     out.push_str("=\"");
-    escape_html(val, out);
+    escape_xml_into(val, out);
     out.push('"');
-}
-
-/// Escapes text and attribute values alike (escaping `"` in text is harmless).
-fn escape_html(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c => out.push(c),
-        }
-    }
 }
 
 #[cfg(test)]

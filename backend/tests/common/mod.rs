@@ -1,4 +1,7 @@
+#![allow(dead_code)]
+
 use std::io::{Cursor, Write};
+use std::path::Path;
 
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
@@ -24,10 +27,18 @@ impl AppClient {
     pub async fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let config = AppConfig::for_test(tmp.path().to_path_buf());
+        Self::with_config(tmp, config).await
+    }
+
+    pub async fn with_config(tmp: tempfile::TempDir, config: AppConfig) -> Self {
         let db = init_db(&config.database_url).await.unwrap();
-        let state = AppState::new(db, config);
+        let state = AppState::init(db, config).unwrap();
         let app = build_router(state.clone());
         Self { app, state, _tmp: tmp }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        self._tmp.path()
     }
 
     pub async fn req(&self, method: Method, uri: &str, cookie: &str, body: Option<Value>) -> axum::response::Response {

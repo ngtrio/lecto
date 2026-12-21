@@ -32,7 +32,7 @@ import { MarkdownExportModal } from '@/components/MarkdownExportModal';
 import { APP_THEME_COLORS, HighlightsList, jobProgress, setDocumentThemeColor, useToastMutation } from '@/components/shared';
 import {
   api,
-  type ActiveTranslationJobSummary,
+  type TranslationJobDto,
   type HighlightDto,
   type ManifestSpineItemDto,
   type ReaderPrefs,
@@ -293,10 +293,7 @@ export function ReaderPage() {
   const { data: bookDetail } = useQuery({
     queryKey: ['book-detail', bookId],
     queryFn: () => api.getBookDetail(bookId),
-    refetchInterval: (q) => {
-      const st = q.state.data?.active_translation_job?.status;
-      return st === 'running' || st === 'queued' ? 3000 : false;
-    },
+    refetchInterval: (q) => (q.state.data?.active_translation_job?.status === 'running' ? 3000 : false),
   });
   const { data: serverPrefs, isError: prefsError } = useQuery({
     queryKey: ['reader-prefs'],
@@ -2322,7 +2319,7 @@ function ChapterCacheNoticePill({
   onGoAdminBooks,
 }: {
   cacheStatus: ChapterCacheStatus | null;
-  activeJob: ActiveTranslationJobSummary | null;
+  activeJob: TranslationJobDto | null;
   bilingualMode: BilingualMode;
   isAdmin: boolean;
   bottomClass: string;
@@ -2331,20 +2328,19 @@ function ChapterCacheNoticePill({
 }) {
   if (bilingualMode === 'original' || !cacheStatus || cacheStatus.dismissed) return null;
 
-  const jobActive = activeJob && (activeJob.status === 'running' || activeJob.status === 'queued');
+  const jobActive = activeJob?.status === 'running';
   let content: ReactNode;
 
   if (jobActive) {
     const activeJobHref = activeJob.current_chapter_href ? normalizeRelHref(activeJob.current_chapter_href) : '';
-    const isThisChap = activeJob.status === 'running' && (activeJobHref === cacheStatus.spineHref || cacheStatus.cachedCount > 0);
+    const isThisChap = activeJobHref === cacheStatus.spineHref || cacheStatus.cachedCount > 0;
     const jp = jobProgress(activeJob);
     const chapHint = activeJob.current_chapter_title ? ` · 正翻 ${activeJob.current_chapter_title}` : '';
     content = isThisChap ? (
       <>本章后台生成中（<strong className="tabular-nums">{cacheStatus.cachedCount}/{cacheStatus.totalCount}</strong> 段）</>
     ) : (
       <>
-        {activeJob.status === 'queued' ? '后台翻译排队中' : '后台整书翻译中'}（
-        <strong className="tabular-nums">{jp.done}/{jp.total}</strong> {jp.unit}{chapHint}）
+        后台整书翻译中（<strong className="tabular-nums">{jp.done}/{jp.total}</strong> {jp.unit}{chapHint}）
       </>
     );
   } else {

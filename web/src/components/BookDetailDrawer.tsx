@@ -41,7 +41,7 @@ export function BookDetailDrawer({
     queryKey: ['book-detail', bookId],
     queryFn: () => api.getBookDetail(bookId!),
     enabled: Boolean(bookId),
-    refetchInterval: (q) => (['running', 'queued'].includes(q.state.data?.active_translation_job?.status ?? '') ? 3000 : false),
+    refetchInterval: (q) => (q.state.data?.active_translation_job?.status === 'running' ? 3000 : false),
   });
 
   const { data: highlights = [], isLoading: hlLoading } = useQuery({

@@ -1,7 +1,15 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::Serialize;
 use serde_json::json;
+
+use crate::epub::EpubError;
+
+#[derive(Debug, Serialize)]
+pub struct OkResponse {
+    pub ok: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -18,12 +26,33 @@ pub enum AppError {
     #[error("Database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("Internal error: {0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(String),
 }
 
 impl AppError {
     pub fn internal(msg: impl Into<String>) -> Self {
-        Self::Internal(anyhow::anyhow!(msg.into()))
+        Self::Internal(msg.into())
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Self::NotFound("文件不存在".into())
+        } else {
+            Self::Internal(e.to_string())
+        }
+    }
+}
+
+impl From<EpubError> for AppError {
+    fn from(e: EpubError) -> Self {
+        match e {
+            EpubError::MissingEntry(m) => Self::NotFound(m),
+            EpubError::ForbiddenAsset(m) => Self::Forbidden(format!("禁止访问的资源: {m}")),
+            EpubError::Io(io) => Self::from(io),
+            other => Self::Internal(other.to_string()),
+        }
     }
 }
 

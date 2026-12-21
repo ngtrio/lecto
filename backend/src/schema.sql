@@ -16,9 +16,16 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+CREATE TABLE IF NOT EXISTS invites (
+    token_hash TEXT NOT NULL PRIMARY KEY,
+    expires_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS books (
     id TEXT NOT NULL PRIMARY KEY,
-    sha256 TEXT NOT NULL UNIQUE,
+    storage_dir TEXT NOT NULL,
+    epub_filename TEXT NOT NULL,
+    cover_filename TEXT,
     original_filename TEXT NOT NULL,
     file_size INTEGER NOT NULL,
     title TEXT NOT NULL,
@@ -27,8 +34,6 @@ CREATE TABLE IF NOT EXISTS books (
     description TEXT NOT NULL DEFAULT '',
     publisher TEXT NOT NULL DEFAULT '',
     isbn TEXT NOT NULL DEFAULT '',
-    cover_hash TEXT,
-    toc_json TEXT NOT NULL,
     chapter_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -72,37 +77,4 @@ CREATE TABLE IF NOT EXISTS ai_configs (
     lookup_model TEXT,
     target_lang TEXT NOT NULL DEFAULT 'zh-CN',
     system_prompt TEXT
-);
-
-CREATE TABLE IF NOT EXISTS book_glossaries (
-    id TEXT NOT NULL PRIMARY KEY,
-    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    source_term TEXT NOT NULL,
-    target_term TEXT NOT NULL,
-    note TEXT NOT NULL DEFAULT '',
-    UNIQUE (book_id, source_term)
-);
-
-CREATE TABLE IF NOT EXISTS chapter_translations (
-    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    spine_href TEXT NOT NULL,
-    target_lang TEXT NOT NULL,
-    block_index INTEGER NOT NULL,
-    source_hash TEXT NOT NULL,
-    translated_text TEXT NOT NULL,
-    PRIMARY KEY (book_id, spine_href, target_lang, block_index)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS translation_jobs (
-    book_id TEXT NOT NULL PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
-    target_lang TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',
-    total_chapters INTEGER NOT NULL DEFAULT 0,
-    completed_chapters INTEGER NOT NULL DEFAULT 0,
-    skipped_chapters_json TEXT NOT NULL,
-    failed_blocks_count INTEGER NOT NULL DEFAULT 0,
-    actual_input_tokens INTEGER NOT NULL DEFAULT 0,
-    actual_output_tokens INTEGER NOT NULL DEFAULT 0,
-    pause_reason TEXT,
-    created_at TEXT NOT NULL
 );

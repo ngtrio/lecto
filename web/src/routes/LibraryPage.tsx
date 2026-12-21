@@ -78,6 +78,10 @@ export function LibraryPage({ user }: { user: UserDto }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const hasActiveFilter = Boolean(search.status || search.lang || search.q);
+  const sortMode = search.sort || 'last_read';
+  const needSeparateContinueQuery = !hasActiveFilter && sortMode !== 'last_read';
+
   const { data: booksRes, isLoading } = useQuery({
     queryKey: ['books', search],
     queryFn: () =>
@@ -85,15 +89,16 @@ export function LibraryPage({ user }: { user: UserDto }) {
         status: search.status,
         lang: search.lang,
         q: search.q,
-        sort: search.sort || 'last_read',
+        sort: sortMode,
       }),
     refetchInterval: (q) =>
-      q.state.data?.items?.some((b) => ['running', 'queued'].includes(b.active_translation_job?.status ?? '')) ? 5000 : false,
+      q.state.data?.items?.some((b) => b.active_translation_job?.status === 'running') ? 5000 : false,
   });
 
   const { data: readingRes } = useQuery({
     queryKey: ['books', 'continue-reading'],
     queryFn: () => api.listBooks({ status: 'reading', sort: 'last_read', limit: 4 }),
+    enabled: needSeparateContinueQuery,
   });
 
   const counts = booksRes?.status_counts ?? { all: 0, reading: 0, unread: 0, finished: 0 };
@@ -106,9 +111,12 @@ export function LibraryPage({ user }: { user: UserDto }) {
   };
 
   const books = booksRes?.items ?? [];
-  const continueBooks = readingRes?.items ?? [];
+  const continueBooks = hasActiveFilter
+    ? []
+    : needSeparateContinueQuery
+      ? (readingRes?.items ?? [])
+      : books.filter((b) => b.state.status === 'reading').slice(0, 4);
   const viewMode = search.view || 'grid';
-  const hasActiveFilter = Boolean(search.status || search.lang || search.q);
   const heading = STATUS_LABELS[search.status || 'all'] || '全部书籍';
 
   const renderThemeToggle = (extraCls: string) => (

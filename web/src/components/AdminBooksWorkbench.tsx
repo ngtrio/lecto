@@ -29,13 +29,11 @@ const pctOf = (done: number, total: number) => (total > 0 ? Math.round((done / t
 function ChapterCoverageBar({ ch, height = 8 }: { ch: AdminWorkbenchChapterDto; height?: number }) {
   const total = Math.max(1, ch.total_blocks);
   const donePct = (ch.completed_blocks / total) * 100;
-  const batchPct = (ch.batching_blocks / total) * 100;
   const failPct = (ch.failed_blocks / total) * 100;
   const fullDone = ch.status === 'completed' && ch.failed_blocks === 0;
   return (
     <div className="flex w-full overflow-hidden rounded-[2px] bg-[var(--border-hairline)]/85" style={{ height }}>
       {donePct > 0 && <span className="h-full transition-all duration-300" style={{ width: `${donePct}%`, background: fullDone ? 'var(--success)' : 'var(--accent)' }} />}
-      {batchPct > 0 && <span className="lecto-batch-stripe h-full transition-all duration-300" style={{ width: `${batchPct}%` }} />}
       {failPct > 0 && <span className="h-full transition-all duration-300" style={{ width: `${Math.max(failPct, 6)}%`, background: 'var(--danger)' }} />}
     </div>
   );
@@ -88,10 +86,9 @@ export function AdminBooksWorkbench({
     return () => window.removeEventListener('mousedown', onDown);
   }, [openMenu]);
 
-  const includeProof = rightSurface === 'manuscript';
   const { data: workbench, isLoading: workbenchLoading, error: workbenchError } = useQuery({
-    queryKey: ['admin-book-workbench', activeBookId, requestedHref ?? '__auto__', includeProof],
-    queryFn: () => api.adminGetBookWorkbench(activeBookId!, { href: requestedHref, proof: includeProof }),
+    queryKey: ['admin-book-workbench', activeBookId],
+    queryFn: () => api.adminGetBookWorkbench(activeBookId!),
     enabled: Boolean(activeBookId),
     placeholderData: (prev) => (prev?.book_id === activeBookId ? prev : undefined),
     refetchInterval: (q) => (q.state.data?.status === 'running' ? 1500 : false),
@@ -116,22 +113,30 @@ export function AdminBooksWorkbench({
 
   const focusedChapter = useMemo(() => {
     if (!workbench || !bodyChapters.length) return null;
-    const wanted = workbench.proof?.spine_href ?? requestedHref;
-    const hit = wanted ? workbench.chapters.find((c) => c.spine_href === wanted) : null;
+    const hit = requestedHref ? workbench.chapters.find((c) => c.spine_href === requestedHref) : null;
     return hit ?? bodyChapters.find((c) => c.status === 'running') ?? bodyChapters.find((c) => c.status === 'partial' || c.status === 'completed') ?? bodyChapters[0];
   }, [workbench, bodyChapters, requestedHref]);
 
+  const proofHref = rightSurface === 'manuscript' && focusedChapter && !focusedChapter.auto_skip ? focusedChapter.spine_href : null;
+  const { data: proof } = useQuery({
+    queryKey: ['admin-chapter-proof', activeBookId, proofHref, focusedChapter?.completed_blocks ?? 0, focusedChapter?.failed_blocks ?? 0],
+    queryFn: () => api.adminGetChapterProof(activeBookId!, proofHref!),
+    enabled: Boolean(activeBookId && proofHref),
+    placeholderData: (prev) => (prev?.spine_href === proofHref ? prev : undefined),
+  });
+
   const invalidateBook = (bookId: string) => {
     qc.invalidateQueries({ queryKey: ['admin-book-workbench', bookId] });
+    qc.invalidateQueries({ queryKey: ['admin-chapter-proof', bookId] });
     qc.invalidateQueries({ queryKey: ['books'] });
   };
 
   const uploadMut = useToastMutation({
     mutationFn: api.adminUploadBooks,
-    invalidate: [['books'], ['tags']],
+    invalidate: [['books']],
     onSuccess: ({ results }) => {
       setImportedCount((n) => n + results.length);
-      if (results[0]) setSelectedBookId(results[0].book.id);
+      if (results[0]) setSelectedBookId(results[0].id);
       const added = results.filter((r) => !r.duplicate).length;
       const dups = results.length - added;
       if (added > 0 && dups > 0) pushToast(`已入库 ${added} 本新书，跳过 ${dups} 本重复文件`, 'success');
@@ -290,7 +295,7 @@ export function AdminBooksWorkbench({
               <div className="max-h-[300px] divide-y divide-[var(--border-hairline)]/60 overflow-y-auto">
                 {filteredBooks.map((b) => {
                   const job = b.active_translation_job;
-                  const running = job?.status === 'running' || job?.status === 'queued';
+                  const running = job?.status === 'running';
                   return (
                     <button key={b.id} type="button" onClick={() => { setSelectedBookId(b.id); setOpenMenu(null); setRightSurface('manuscript'); }} className={`flex w-full items-center gap-2 px-2.5 py-2 text-left transition ${b.id === activeBookId ? 'bg-[var(--accent-soft)]/50' : 'hover:bg-[var(--bg-subtle)]/60'}`}>
                       <div className="h-[28px] w-[20px] shrink-0 overflow-hidden rounded-[2px]">
@@ -439,7 +444,7 @@ export function AdminBooksWorkbench({
               <span className={workbench?.status === 'running' ? 'font-medium text-[var(--accent)]' : workbench?.status === 'paused' ? 'text-[var(--danger)]' : 'text-[var(--ink-muted)]'}>{statusLabel}</span>
               {workbench && (
                 <span className="hidden text-[10.5px] text-[var(--ink-muted)] xl:inline">
-                  · {formatTokens(workbench.actual_input_tokens + workbench.actual_output_tokens)}/{formatTokens(workbench.estimated_tokens)} tok
+                  · {formatTokens((workbench.active_job?.actual_input_tokens ?? 0) + (workbench.active_job?.actual_output_tokens ?? 0))}/{formatTokens(workbench.estimated_tokens)} tok
                   {workbench.translate_model ? ` · ${workbench.translate_model}` : ''}
                 </span>
               )}
@@ -511,7 +516,7 @@ export function AdminBooksWorkbench({
                   <strong className="text-[var(--ink-primary)]">C{bodyIndexMap.get(inspectedChapter.spine_href)} · {stripChapterPrefix(inspectedChapter.title)}</strong>{' '}
                   · 覆盖 {inspectedChapter.completed_blocks}/{inspectedChapter.total_blocks} 段（{pctOf(inspectedChapter.completed_blocks, inspectedChapter.total_blocks)}%）
                   {inspectedChapter.failed_blocks > 0 ? ` · 含 ${inspectedChapter.failed_blocks} 处异常` : ''}
-                  {inspectedChapter.batching_blocks > 0 ? ` · 批翻中 ${inspectedChapter.batching_blocks} 段` : ''}
+                  {inspectedChapter.status === 'running' ? ' · 正在翻译本章' : ''}
                 </div>
               )}
             </div>
@@ -536,7 +541,7 @@ export function AdminBooksWorkbench({
               key={`${workbench?.book_id ?? ''}:${focusedChapter?.spine_href ?? ''}`}
               workbench={workbench ?? null}
               chapter={focusedChapter}
-              proof={workbench?.proof ?? null}
+              proof={proof ?? null}
               onTranslateThisChapter={() => focusedChapter && launchSelected([focusedChapter.spine_href], false)}
               onOpenBrief={() => setRightSurface('brief')}
             />
@@ -565,7 +570,7 @@ function ManuscriptProofSurface({
   const retryBlockMut = useToastMutation({
     mutationFn: (opts: { spineHref: string; blockIndex: number }) =>
       api.adminRetryChapterBlock(bookId, { spine_href: opts.spineHref, block_index: opts.blockIndex }),
-    invalidate: [['admin-book-workbench', bookId], ['books']],
+    invalidate: [['admin-book-workbench', bookId], ['admin-chapter-proof', bookId], ['books']],
     onSuccess: (res, vars) =>
       pushToast(res.status === 'translated' ? `已带上下文重翻第 ${vars.blockIndex + 1} 段` : res.error_reason || '重试仍未成功', res.status === 'translated' ? 'success' : 'error'),
   });
@@ -578,11 +583,11 @@ function ManuscriptProofSurface({
   }
 
   const paragraphs = proof?.paragraphs ?? [];
-  const { total_blocks: totalCount, completed_blocks: doneCount, failed_blocks: failedCount, batching_blocks: batchingCount } = proof ?? chapter;
-  const pendingCount = Math.max(0, totalCount - doneCount - failedCount - batchingCount);
+  const { total_blocks: totalCount, completed_blocks: doneCount, failed_blocks: failedCount } = chapter;
+  const isChapterRunning = chapter.status === 'running';
+  const pendingCount = Math.max(0, totalCount - doneCount - failedCount);
   const firstFailedIndex = paragraphs.find((p) => p.status === 'failed')?.block_index ?? -1;
-  const batchingParas = paragraphs.filter((p) => p.status === 'batching');
-  const hasVisibleContent = paragraphs.some((p) => p.status === 'translated' || p.status === 'failed') || batchingParas.length > 0;
+  const hasVisibleContent = isChapterRunning || paragraphs.some((p) => p.status === 'translated' || p.status === 'failed');
   const facing = layout === 'facing';
 
   return (
@@ -628,7 +633,7 @@ function ManuscriptProofSurface({
         ) : (
           <article className="mt-4 divide-y divide-[var(--border-hairline)]/45">
             {paragraphs.map((p) => {
-              if (p.status === 'pending' || p.status === 'batching') return null;
+              if (p.status === 'pending') return null;
               const failed = p.status === 'failed';
               const isRetrying = retryBlockMut.isPending && retryBlockMut.variables?.spineHref === chapter.spine_href && retryBlockMut.variables?.blockIndex === p.block_index;
               const retry = () => retryBlockMut.mutate({ spineHref: chapter.spine_href, blockIndex: p.block_index });
@@ -664,22 +669,16 @@ function ManuscriptProofSurface({
               );
             })}
 
-            {batchingParas.length > 0 && (
-              <div className="mt-3 overflow-hidden rounded-md border border-[var(--accent)]/30 bg-[var(--accent-soft)]/30">
-                <div className="lecto-batch-stripe h-[3px] w-full" />
-                <div className="px-3.5 py-2.5">
-                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]">
-                    <span className="lecto-pulse-dot !h-1.5 !w-1.5" />
-                    {batchingParas.length === 1
-                      ? `正在翻译 ¶${batchingParas[0].block_index + 1}`
-                      : `连贯批翻中（¶${batchingParas[0].block_index + 1}–¶${batchingParas[batchingParas.length - 1].block_index + 1}，共 ${batchingParas.length} 段）`}
-                  </span>
-                  <p className="font-editorial mt-1.5 line-clamp-2 text-[13px] leading-[1.6] text-[var(--ink-muted)]">{batchingParas[0].source}</p>
-                </div>
+            {isChapterRunning && pendingCount > 0 && (
+              <div className="mt-3 rounded-md border border-[var(--accent)]/30 bg-[var(--accent-soft)]/30 px-3.5 py-2.5">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--accent)]">
+                  <span className="lecto-pulse-dot !h-1.5 !w-1.5" />
+                  正在翻译本章（已完成 {doneCount}/{totalCount} 段，余 {pendingCount} 段）
+                </span>
               </div>
             )}
 
-            {pendingCount > 0 && batchingParas.length === 0 && (
+            {pendingCount > 0 && !isChapterRunning && (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-4 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                   <span className="text-[var(--ink-secondary)]">本章余下 <strong>{pendingCount}</strong> 段尚未翻译</span>

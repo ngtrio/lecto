@@ -1,15 +1,15 @@
-pub mod auth;
+mod auth;
 pub mod config;
 pub mod db;
 pub mod epub;
 pub mod error;
-pub mod library;
-pub mod llm;
-pub mod reader;
+mod library;
+mod llm;
+mod reader;
 pub mod state;
 pub mod storage;
-pub mod translation;
-pub mod web_assets;
+mod translation;
+mod web_assets;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
@@ -46,7 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/highlights/{id}", patch(reader::update_highlight).delete(reader::delete_highlight))
         // Bilingual Cache, Contextual Lookup & Book Glossary
         .route("/books/{id}/chapters/translations", get(translation::get_chapter_translations))
-        .route("/books/{id}/lookup", post(translation::lookup_selection_sse))
+        .route("/books/{id}/lookup", post(reader::lookup_selection_sse))
         .route("/books/{id}/glossary", get(translation::list_glossary).post(translation::create_glossary_entry))
         .route("/books/{id}/glossary/{entry_id}", patch(translation::update_glossary_entry).delete(translation::delete_glossary_entry))
         // Admin Backend
@@ -57,6 +57,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/settings/ai/test", post(llm::test_admin_ai_config))
         .route("/admin/books/upload", post(library::upload_books).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)))
         .route("/admin/books/{id}/translation-workbench", get(translation::get_book_translation_workbench))
+        .route("/admin/books/{id}/chapters/proof", get(translation::get_chapter_proof))
         .route("/admin/books/{id}/chapters/retry-block", post(translation::retry_chapter_block))
         .route("/admin/books/{id}/glossary/extract", post(translation::extract_book_glossary))
         .route("/admin/books/{id}", patch(library::update_book).delete(library::delete_book))
