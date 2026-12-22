@@ -44,12 +44,7 @@
   --success-soft: #1B3025;
 }
 
-html {
-  height: 100%;
-  height: 100dvh;
-  -webkit-text-size-adjust: 100%;
-}
-
+html { height: 100%; height: 100dvh; -webkit-text-size-adjust: 100%; }
 html, body, #root {
   margin: 0;
   padding: 0;
@@ -59,10 +54,7 @@ html, body, #root {
   -webkit-font-smoothing: antialiased;
   overscroll-behavior-y: none;
 }
-
-body, #root {
-  height: 100%;
-}
+body, #root { height: 100%; }
 
 @layer base {
   button, a, select, input[type="checkbox"], input[type="range"] {
@@ -72,8 +64,6 @@ body, #root {
 }
 
 .font-editorial { font-family: var(--font-serif); }
-
-/* Reader chrome font roles (tokens set by ReaderPage) */
 .font-r-mono { font-family: var(--r-font-mono); }
 .font-r-display { font-family: var(--r-font-display); }
 .font-r-orig { font-family: var(--r-font-orig); }
@@ -96,16 +86,27 @@ body, #root {
     background: var(--btn-ink);
     color: var(--btn-ink-text);
   }
+  .lecto-btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50;
+  }
+  .lecto-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12.5px] font-medium transition hover:opacity-90 disabled:opacity-50;
+    background: var(--btn-ink);
+    color: var(--btn-ink-text);
+  }
+  .lecto-icon-btn {
+    @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)];
+  }
+  .lecto-card {
+    @apply rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-6;
+  }
+  .lecto-empty {
+    @apply rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-8 text-center text-[12.5px] text-[var(--ink-muted)];
+  }
 }
 
-.no-scrollbar {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
@@ -114,12 +115,7 @@ body, #root {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.18); }
 }
-
 .lecto-pulse-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent);
-  animation: lecto-pulse 1.3s infinite ease-in-out;
+  display: inline-block; width: 7px; height: 7px; border-radius: 999px;
+  background: var(--accent); animation: lecto-pulse 1.3s infinite ease-in-out;
 }

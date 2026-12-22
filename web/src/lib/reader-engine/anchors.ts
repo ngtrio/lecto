@@ -1,11 +1,6 @@
 /**
- * Clean block-offset anchor serialization, TextQuoteSelector verification,
- * and selection context extraction for the self-built DOM reader.
- *
- * Anchor formats:
- * - Reading position: `b:{blockIndex}`
- * - Block highlight:  `b:{startBlock}:{startOffset}-b:{endBlock}:{endOffset}`
- * - Non-block range:  `t:{startOffset}-{endOffset}`
+ * Block-offset anchor serialization, TextQuoteSelector fallback, and selection context.
+ * Formats: `b:{idx}` | `b:{startIdx}:{startOff}-b:{endIdx}:{endOff}` | `t:{startOff}-{endOff}`.
  */
 
 export const LECTO_BLOCK_ATTR = 'data-lecto-block';
@@ -15,229 +10,122 @@ export const LECTO_UI_ATTR = 'data-lecto-ui';
 const BLOCK_RANGE_RE = /^b:(\d+):(\d+)-b:(\d+):(\d+)$/;
 const BLOCK_POS_RE = /^b:(\d+)$/;
 const TEXT_RANGE_RE = /^t:(\d+)-(\d+)$/;
+const SKIP_SEL = `[${LECTO_TR_ATTR}],[${LECTO_UI_ATTR}]`;
 
-function normalizeWhitespace(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
-}
+interface TextSeg { node: Text; start: number; end: number }
 
-export function isInsideTranslation(node: Node | null): boolean {
-  let cur: Node | null = node;
-  while (cur) {
-    if (cur.nodeType === 1) {
-      const el = cur as Element;
-      if (el.hasAttribute(LECTO_TR_ATTR) || el.hasAttribute(LECTO_UI_ATTR)) return true;
-    }
-    cur = cur.parentNode;
-  }
-  return false;
-}
-
-export function findContainingBlockElement(node: Node | null): HTMLElement | null {
-  let cur: Node | null = node;
-  while (cur) {
-    if (cur.nodeType === 1 && (cur as Element).hasAttribute(LECTO_BLOCK_ATTR)) {
-      return cur as HTMLElement;
-    }
-    cur = cur.parentNode;
-  }
-  return null;
-}
-
-function getBlockIndex(el: Element | null): number | null {
-  if (!el) return null;
-  const raw = el.getAttribute(LECTO_BLOCK_ATTR);
-  if (raw === null) return null;
-  const n = Number.parseInt(raw, 10);
+const normWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+const asElement = (n: Node | null): Element | null => (n?.nodeType === 1 ? (n as Element) : (n?.parentElement ?? null));
+const readBlockIdx = (el: Element | null): number | null => {
+  const n = Number.parseInt(el?.getAttribute(LECTO_BLOCK_ATTR) ?? '', 10);
   return Number.isNaN(n) ? null : n;
-}
+};
+
+export const isInsideTranslation = (n: Node | null): boolean => Boolean(asElement(n)?.closest(SKIP_SEL));
+export const findContainingBlockElement = (n: Node | null): HTMLElement | null => asElement(n)?.closest<HTMLElement>(`[${LECTO_BLOCK_ATTR}]`) ?? null;
 
 export function parseBlockIndexFromAnchor(anchor: string | null | undefined): number | null {
-  if (!anchor) return null;
-  const m1 = BLOCK_RANGE_RE.exec(anchor.trim());
-  if (m1) return Number.parseInt(m1[1], 10);
-  const m2 = BLOCK_POS_RE.exec(anchor.trim());
-  if (m2) return Number.parseInt(m2[1], 10);
-  return null;
+  const s = anchor?.trim();
+  const m = s ? (BLOCK_RANGE_RE.exec(s) ?? BLOCK_POS_RE.exec(s)) : null;
+  return m ? Number(m[1]) : null;
 }
 
-interface TextSegment {
-  node: Text;
-  start: number;
-  end: number;
-}
-
-function collectOriginalTextSegments(root: Node): { segments: TextSegment[]; fullText: string } {
-  const segments: TextSegment[] = [];
-  let offset = 0;
+function collectOriginalText(root: Node): { segments: TextSeg[]; fullText: string } {
+  const segments: TextSeg[] = [];
   let fullText = '';
-  const doc = root.ownerDocument ?? document;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      return isInsideTranslation(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
-    },
+  const walker = (root.ownerDocument ?? document).createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (isInsideTranslation(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
-  let cur = walker.nextNode();
-  while (cur) {
-    const text = cur as Text;
-    const val = text.nodeValue ?? '';
-    if (val.length > 0) {
-      segments.push({ node: text, start: offset, end: offset + val.length });
-      fullText += val;
-      offset += val.length;
-    }
-    cur = walker.nextNode();
+  for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+    const val = (cur as Text).nodeValue ?? '';
+    if (!val) continue;
+    segments.push({ node: cur as Text, start: fullText.length, end: fullText.length + val.length });
+    fullText += val;
   }
   return { segments, fullText };
 }
 
-function boundaryOffsetInRoot(root: Node, container: Node, offset: number): number | null {
+function boundaryOffsetInRoot(root: Node, container: Node, offset: number, collected = collectOriginalText(root)): number | null {
   if (!root.contains(container)) return null;
-  const doc = root.ownerDocument ?? document;
   try {
-    const probe = doc.createRange();
+    const probe = (root.ownerDocument ?? document).createRange();
     probe.setStart(root, 0);
     probe.setEnd(container, offset);
-    // Measure length excluding any `.lecto-tr` nodes inside `probe`
-    const { segments } = collectOriginalTextSegments(root);
-    let total = 0;
-    for (const seg of segments) {
-      const cmpStart = probe.comparePoint(seg.node, 0);
-      if (cmpStart > 0) break;
-      const cmpEnd = probe.comparePoint(seg.node, seg.node.length);
-      if (cmpEnd <= 0) {
-        total += seg.node.length;
-      } else if (container === seg.node) {
-        total += offset;
-        break;
-      } else {
-        // container is an ancestor element splitting inside this segment's tree position
-        const sub = doc.createRange();
-        sub.setStart(seg.node, 0);
-        sub.setEnd(container, offset);
-        total += Math.min(seg.node.length, sub.toString().length);
-        break;
-      }
+    for (const seg of collected.segments) {
+      if (container === seg.node) return seg.start + offset;
+      if (probe.comparePoint(seg.node, 0) > 0) return seg.start;
     }
-    return total;
+    return collected.fullText.length;
   } catch {
     return null;
   }
 }
 
-function offsetToDomPoint(segments: TextSegment[], targetOffset: number, preferEnd: boolean): { node: Text; offset: number } | null {
-  if (segments.length === 0) return null;
-  const clamped = Math.max(0, Math.min(targetOffset, segments[segments.length - 1].end));
-  for (const seg of segments) {
-    if (preferEnd ? clamped <= seg.end : clamped < seg.end) {
-      return { node: seg.node, offset: Math.max(0, clamped - seg.start) };
-    }
-  }
-  const last = segments[segments.length - 1];
-  return { node: last.node, offset: last.node.length };
-}
-
-/** Builds a Range from original-text offsets (translation nodes excluded) within start/end segment lists. */
-function rangeFromOffsets(startSegs: TextSegment[], startOffset: number, endSegs: TextSegment[], endOffset: number): Range | null {
-  const startPt = offsetToDomPoint(startSegs, startOffset, false);
-  const endPt = offsetToDomPoint(endSegs, endOffset, true);
-  if (!startPt || !endPt) return null;
-  const range = startPt.node.ownerDocument.createRange();
-  range.setStart(startPt.node, startPt.offset);
-  range.setEnd(endPt.node, endPt.offset);
+function rangeFromOffsets(startSegs: TextSeg[], startOff: number, endSegs: TextSeg[], endOff: number): Range | null {
+  const locate = (segs: TextSeg[], off: number, preferEnd: boolean) => {
+    if (!segs.length) return null;
+    const clamped = Math.max(0, Math.min(off, segs[segs.length - 1].end));
+    const seg = segs.find((s) => (preferEnd ? clamped <= s.end : clamped < s.end)) ?? segs[segs.length - 1];
+    return { node: seg.node, offset: Math.max(0, clamped - seg.start) };
+  };
+  const s = locate(startSegs, startOff, false);
+  const e = locate(endSegs, endOff, true);
+  if (!s || !e) return null;
+  const range = s.node.ownerDocument.createRange();
+  range.setStart(s.node, s.offset);
+  range.setEnd(e.node, e.offset);
   return range;
 }
 
 export function serializeRangeAnchor(articleEl: HTMLElement, range: Range): { anchor: string; blockIndex: number | null } {
-  const startBlockEl = findContainingBlockElement(range.startContainer);
-  const endBlockEl = findContainingBlockElement(range.endContainer);
-  const startIdx = getBlockIndex(startBlockEl);
-  const endIdx = getBlockIndex(endBlockEl);
-
-  if (startBlockEl && endBlockEl && startIdx !== null && endIdx !== null) {
-    const startOff = boundaryOffsetInRoot(startBlockEl, range.startContainer, range.startOffset);
-    const endOff = boundaryOffsetInRoot(endBlockEl, range.endContainer, range.endOffset);
-    if (startOff !== null && endOff !== null && (endIdx > startIdx || endOff > startOff)) {
-      return { anchor: `b:${startIdx}:${startOff}-b:${endIdx}:${endOff}`, blockIndex: startIdx };
+  const startEl = findContainingBlockElement(range.startContainer);
+  const endEl = findContainingBlockElement(range.endContainer);
+  const startIdx = readBlockIdx(startEl);
+  const endIdx = readBlockIdx(endEl);
+  if (startEl && endEl && startIdx !== null && endIdx !== null) {
+    const s = boundaryOffsetInRoot(startEl, range.startContainer, range.startOffset);
+    const e = boundaryOffsetInRoot(endEl, range.endContainer, range.endOffset);
+    if (s !== null && e !== null && (endIdx > startIdx || e > s)) {
+      return { anchor: `b:${startIdx}:${s}-b:${endIdx}:${e}`, blockIndex: startIdx };
     }
   }
-
-  const startOff = boundaryOffsetInRoot(articleEl, range.startContainer, range.startOffset) ?? 0;
-  const endOff = boundaryOffsetInRoot(articleEl, range.endContainer, range.endOffset) ?? startOff;
-  return { anchor: `t:${startOff}-${Math.max(startOff, endOff)}`, blockIndex: startIdx };
+  const s = boundaryOffsetInRoot(articleEl, range.startContainer, range.startOffset) ?? 0;
+  const e = boundaryOffsetInRoot(articleEl, range.endContainer, range.endOffset) ?? s;
+  return { anchor: `t:${s}-${Math.max(s, e)}`, blockIndex: startIdx };
 }
 
-function findQuoteRangeInRoot(
-  root: Node,
-  quotedText: string,
-  prefixContext = '',
-  suffixContext = '',
-): Range | null {
-  const target = normalizeWhitespace(quotedText);
-  if (!target) return null;
-
-  const { segments, fullText } = collectOriginalTextSegments(root);
+function findQuoteRangeInRoot(root: Node, quotedText: string, prefix = '', suffix = ''): Range | null {
+  const target = normWs(quotedText);
+  const { segments, fullText } = target ? collectOriginalText(root) : { segments: [], fullText: '' };
   if (!fullText) return null;
 
-  // Build normalized string with char-index map back to raw offsets
-  const normChars: string[] = [];
   const normToRaw: number[] = [];
-  let prevSpace = true;
-  for (let i = 0; i < fullText.length; i++) {
-    const ch = fullText[i];
-    if (/\s/.test(ch)) {
-      if (!prevSpace) {
-        normChars.push(' ');
-        normToRaw.push(i);
-        prevSpace = true;
-      }
-    } else {
-      normChars.push(ch);
-      normToRaw.push(i);
-      prevSpace = false;
-    }
+  let normFull = '';
+  for (let i = 0, prevSp = true; i < fullText.length; i++) {
+    const sp = /\s/.test(fullText[i]);
+    if (sp && prevSp) continue;
+    normFull += sp ? ' ' : fullText[i];
+    normToRaw.push(i);
+    prevSp = sp;
   }
-  while (normChars.length > 0 && normChars[normChars.length - 1] === ' ') {
-    normChars.pop();
+  if (normFull.endsWith(' ')) {
+    normFull = normFull.slice(0, -1);
     normToRaw.pop();
   }
-  const normFull = normChars.join('');
-  if (!normFull) return null;
 
   const matches: number[] = [];
-  let pos = normFull.indexOf(target);
-  while (pos !== -1) {
-    matches.push(pos);
-    pos = normFull.indexOf(target, pos + 1);
-  }
-  if (matches.length === 0) return null;
+  for (let pos = normFull.indexOf(target); pos !== -1; pos = normFull.indexOf(target, pos + 1)) matches.push(pos);
+  if (!matches.length) return null;
 
-  let bestPos = matches[0];
-  if (matches.length > 1) {
-    const pre = normalizeWhitespace(prefixContext);
-    const suf = normalizeWhitespace(suffixContext);
-    let bestScore = -1;
-    for (const m of matches) {
-      let score = 0;
-      if (pre) {
-        const before = normFull.slice(Math.max(0, m - pre.length - 8), m);
-        if (before.endsWith(pre) || before.includes(pre)) score += 2;
-      }
-      if (suf) {
-        const after = normFull.slice(m + target.length, m + target.length + suf.length + 8);
-        if (after.startsWith(suf) || after.includes(suf)) score += 2;
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        bestPos = m;
-      }
-    }
-  }
-
-  const rawStart = normToRaw[bestPos];
-  const rawEndLast = normToRaw[bestPos + target.length - 1];
-  if (rawStart === undefined || rawEndLast === undefined) return null;
-
-  return rangeFromOffsets(segments, rawStart, segments, rawEndLast + 1);
+  const pre = normWs(prefix);
+  const suf = normWs(suffix);
+  const score = (m: number) =>
+    (pre && normFull.slice(Math.max(0, m - pre.length - 8), m).includes(pre) ? 2 : 0) +
+    (suf && normFull.slice(m + target.length, m + target.length + suf.length + 8).includes(suf) ? 2 : 0);
+  const best = matches.length > 1 ? matches.reduce((a, b) => (score(b) > score(a) ? b : a), matches[0]) : matches[0];
+  const rawStart = normToRaw[best];
+  const rawEnd = normToRaw[best + target.length - 1];
+  return rawStart !== undefined && rawEnd !== undefined ? rangeFromOffsets(segments, rawStart, segments, rawEnd + 1) : null;
 }
 
 export function resolveAnchorToRange(
@@ -246,82 +134,62 @@ export function resolveAnchorToRange(
   quote?: { quotedText?: string; prefixContext?: string; suffixContext?: string; blockIndex?: number | null },
 ): Range | null {
   const trimmed = anchor.trim();
-  const expected = quote?.quotedText ? normalizeWhitespace(quote.quotedText) : '';
-  const matchesQuote = (range: Range | null): range is Range =>
-    Boolean(range && !range.collapsed && (!expected || normalizeWhitespace(range.toString()).includes(expected)));
+  const expected = quote?.quotedText ? normWs(quote.quotedText) : '';
+  const ok = (r: Range | null): r is Range => Boolean(r && !r.collapsed && (!expected || normWs(r.toString()).includes(expected)));
 
   const mBlock = BLOCK_RANGE_RE.exec(trimmed);
   if (mBlock) {
-    const startIdx = Number.parseInt(mBlock[1], 10);
-    const startOff = Number.parseInt(mBlock[2], 10);
-    const endIdx = Number.parseInt(mBlock[3], 10);
-    const endOff = Number.parseInt(mBlock[4], 10);
-    const startEl = articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${startIdx}"]`);
-    const endEl = startIdx === endIdx ? startEl : articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${endIdx}"]`);
+    const [, si, so, ei, eo] = mBlock.map(Number);
+    const startEl = articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${si}"]`);
+    const endEl = si === ei ? startEl : articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${ei}"]`);
     if (startEl && endEl) {
-      const startSegs = collectOriginalTextSegments(startEl).segments;
-      const endSegs = startIdx === endIdx ? startSegs : collectOriginalTextSegments(endEl).segments;
-      const range = rangeFromOffsets(startSegs, startOff, endSegs, endOff);
-      if (matchesQuote(range)) return range;
+      const sSegs = collectOriginalText(startEl).segments;
+      const r = rangeFromOffsets(sSegs, so, si === ei ? sSegs : collectOriginalText(endEl).segments, eo);
+      if (ok(r)) return r;
     }
   }
 
   const mText = TEXT_RANGE_RE.exec(trimmed);
   if (mText) {
-    const start = Number.parseInt(mText[1], 10);
-    const end = Number.parseInt(mText[2], 10);
-    const { segments } = collectOriginalTextSegments(articleEl);
-    const range = end > start ? rangeFromOffsets(segments, start, segments, end) : null;
-    if (matchesQuote(range)) return range;
+    const [, s, e] = mText.map(Number);
+    const segs = e > s ? collectOriginalText(articleEl).segments : [];
+    const r = segs.length ? rangeFromOffsets(segs, s, segs, e) : null;
+    if (ok(r)) return r;
   }
 
-  // Fallback by TextQuoteSelector (block-scoped first, then chapter-scoped)
-  if (expected) {
-    const blkIdx = quote?.blockIndex ?? parseBlockIndexFromAnchor(trimmed);
-    if (blkIdx !== null && blkIdx !== undefined) {
-      const blkEl = articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${blkIdx}"]`);
-      if (blkEl) {
-        const found = findQuoteRangeInRoot(blkEl, expected, quote?.prefixContext, quote?.suffixContext);
-        if (found) return found;
-      }
-    }
-    return findQuoteRangeInRoot(articleEl, expected, quote?.prefixContext, quote?.suffixContext);
-  }
-
-  return null;
-}
-
-function extractContainingSentence(fullText: string, selStart: number, selEnd: number): string {
-  const isSentenceEnd = (ch: string) => /[.!?。！？\n]/.test(ch);
-  let s = selStart;
-  while (s > 0 && !isSentenceEnd(fullText[s - 1])) s -= 1;
-  let e = selEnd;
-  while (e < fullText.length && !isSentenceEnd(fullText[e])) e += 1;
-  if (e < fullText.length && /[.!?。！？]/.test(fullText[e])) e += 1;
-  const sentence = normalizeWhitespace(fullText.slice(s, e));
-  return sentence.length > 600 ? normalizeWhitespace(fullText.slice(Math.max(0, selStart - 160), Math.min(fullText.length, selEnd + 160))) : sentence;
+  if (!expected) return null;
+  const blkIdx = quote?.blockIndex ?? parseBlockIndexFromAnchor(trimmed);
+  const blkEl = blkIdx != null ? articleEl.querySelector<HTMLElement>(`[${LECTO_BLOCK_ATTR}="${blkIdx}"]`) : null;
+  return (blkEl && findQuoteRangeInRoot(blkEl, expected, quote?.prefixContext, quote?.suffixContext))
+    || findQuoteRangeInRoot(articleEl, expected, quote?.prefixContext, quote?.suffixContext);
 }
 
 export function extractSelectionContext(
-  articleEl: HTMLElement,
-  range: Range,
+  articleEl: HTMLElement, range: Range,
 ): { quotedText: string; prefixContext: string; suffixContext: string; sentenceContext: string } {
   const startBlock = findContainingBlockElement(range.startContainer);
-  const endBlock = findContainingBlockElement(range.endContainer);
-  const scopeRoot: Node = startBlock && startBlock === endBlock ? startBlock : articleEl;
-
-  const { fullText } = collectOriginalTextSegments(scopeRoot);
-  const startOff = boundaryOffsetInRoot(scopeRoot, range.startContainer, range.startOffset);
-  const endOff = boundaryOffsetInRoot(scopeRoot, range.endContainer, range.endOffset);
-
-  if (startOff !== null && endOff !== null && endOff > startOff) {
-    const quotedText = normalizeWhitespace(fullText.slice(startOff, endOff));
-    const prefixContext = normalizeWhitespace(fullText.slice(Math.max(0, startOff - 36), startOff)).slice(-32);
-    const suffixContext = normalizeWhitespace(fullText.slice(endOff, Math.min(fullText.length, endOff + 36))).slice(0, 32);
-    const sentenceContext = extractContainingSentence(fullText, startOff, endOff) || quotedText;
-    return { quotedText, prefixContext, suffixContext, sentenceContext };
+  const scopeRoot: Node = startBlock && startBlock === findContainingBlockElement(range.endContainer) ? startBlock : articleEl;
+  const collected = collectOriginalText(scopeRoot);
+  const { fullText } = collected;
+  const s = boundaryOffsetInRoot(scopeRoot, range.startContainer, range.startOffset, collected);
+  const e = boundaryOffsetInRoot(scopeRoot, range.endContainer, range.endOffset, collected);
+  if (s === null || e === null || e <= s) {
+    const raw = normWs(range.toString());
+    return { quotedText: raw, prefixContext: '', suffixContext: '', sentenceContext: raw };
   }
 
-  const raw = normalizeWhitespace(range.toString());
-  return { quotedText: raw, prefixContext: '', suffixContext: '', sentenceContext: raw };
+  const quotedText = normWs(fullText.slice(s, e));
+  let sentStart = s;
+  while (sentStart > 0 && !/[.!?。！？\n]/.test(fullText[sentStart - 1])) sentStart--;
+  let sentEnd = e;
+  while (sentEnd < fullText.length && !/[.!?。！？\n]/.test(fullText[sentEnd])) sentEnd++;
+  if (sentEnd < fullText.length && /[.!?。！？]/.test(fullText[sentEnd])) sentEnd++;
+  const sentence = normWs(fullText.slice(sentStart, sentEnd));
+
+  return {
+    quotedText,
+    prefixContext: normWs(fullText.slice(Math.max(0, s - 36), s)).slice(-32),
+    suffixContext: normWs(fullText.slice(e, Math.min(fullText.length, e + 36))).slice(0, 32),
+    sentenceContext: (sentence.length > 600 ? normWs(fullText.slice(Math.max(0, s - 160), Math.min(fullText.length, e + 160))) : sentence) || quotedText,
+  };
 }

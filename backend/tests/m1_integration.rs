@@ -191,11 +191,10 @@ async fn storage_collision_rename_and_direct_atomic_translation_persistence() {
 
     // 3. Direct atomic persistence into `books/<Author>/<Title>/translations/<lang>.json`
     let book2 = lecto_backend::db::load_book(&c.state.db, &id2).await.unwrap();
-    let bref2 = book2.as_ref();
-    let tr_file = books_dir.join(bref2.storage_dir).join("translations/zh-CN.json");
+    let tr_file = books_dir.join(&book2.storage_dir).join("translations/zh-CN.json");
 
     c.state.storage.upsert_chapter_blocks(
-        bref2,
+        &book2,
         "text/ch01.xhtml",
         "zh-CN",
         &[StoredBlock { i: 0, h: "deadbeefdeadbeef".into(), t: "第一章".into() }],
@@ -205,6 +204,6 @@ async fn storage_collision_rename_and_direct_atomic_translation_persistence() {
     assert_eq!(live["blocks"].as_array().unwrap().len(), 1);
 
     let rebooted = StorageService::init(&cfg).unwrap();
-    let reloaded = rebooted.load_translation_doc(bref2, "zh-CN").await.unwrap();
+    let reloaded = rebooted.load_translation_doc(&book2, "zh-CN").await.unwrap();
     assert_eq!(reloaded.chapters["text/ch01.xhtml"][0].t, "第一章");
 }

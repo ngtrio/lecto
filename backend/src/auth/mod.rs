@@ -8,12 +8,13 @@ use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::db::DbPool;
-use crate::error::{AppError, AppResult, OkResponse};
+use crate::error::{require_non_empty, AppError, AppResult, OkResponse};
 use crate::state::AppState;
 
 const SESSION_COOKIE_NAME: &str = "lecto_session";
@@ -54,18 +55,9 @@ pub struct ReaderPrefs {
 impl Default for ReaderPrefs {
     fn default() -> Self {
         Self {
-            theme: "paper".into(),
-            font: "serif".into(),
-            font_size: 18,
-            line_height: 1.78,
-            layout: "scroll".into(),
-            margin: "medium".into(),
-            default_bilingual_mode: "dual".into(),
-            veil: true,
-            spotlight: true,
-            show_inline_notes: true,
-            tr_scale: 0.89,
-            tr_opacity: 0.9,
+            theme: "paper".into(), font: "serif".into(), font_size: 18, line_height: 1.78,
+            layout: "scroll".into(), margin: "medium".into(), default_bilingual_mode: "dual".into(),
+            veil: true, spotlight: true, show_inline_notes: true, tr_scale: 0.89, tr_opacity: 0.9,
         }
     }
 }
@@ -75,12 +67,6 @@ impl ReaderPrefs {
         self.tr_scale = self.tr_scale.clamp(0.8, 1.0);
         self.tr_opacity = self.tr_opacity.clamp(0.55, 1.0);
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct AuthStatusResponse {
-    pub needs_setup: bool,
-    pub user: Option<UserDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,9 +91,8 @@ pub struct UpdateMeRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateUserRequest {
-    pub username: String,
-    pub display_name: String,
-    pub password: String,
+    #[serde(flatten)]
+    pub base: RegisterRequest,
     pub role: Option<String>,
 }
 
@@ -116,16 +101,6 @@ pub struct UpdateUserRequest {
     pub display_name: Option<String>,
     pub is_active: Option<bool>,
     pub reset_password: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InviteResponse {
-    pub token: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InviteCheckResponse {
-    pub valid: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,19 +113,11 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let jar = CookieJar::from_request_parts(parts, state)
-            .await
-            .map_err(|_| AppError::Unauthorized("无法读取登录凭证".into()))?;
-        let raw_token = jar
-            .get(SESSION_COOKIE_NAME)
-            .map(|c| c.value().to_string())
-            .ok_or_else(|| AppError::Unauthorized("请先登录".into()))?;
-        let user = lookup_session_user(&state.db, &raw_token)
-            .await?
+        let jar = CookieJar::from_request_parts(parts, state).await.map_err(|_| AppError::Unauthorized("无法读取登录凭证".into()))?;
+        let token = jar.get(SESSION_COOKIE_NAME).ok_or_else(|| AppError::Unauthorized("请先登录".into()))?.value();
+        let user = lookup_session_user(&state.db, token).await?
             .ok_or_else(|| AppError::Unauthorized("登录会话已失效，请重新登录".into()))?;
-        if !user.is_active {
-            return Err(AppError::Forbidden("该账号已被停用".into()));
-        }
+        if !user.is_active { return Err(AppError::Forbidden("该账号已被停用".into())); }
         Ok(AuthUser(user))
     }
 }
@@ -160,28 +127,21 @@ impl FromRequestParts<AppState> for AdminUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
-        if user.role != "admin" {
-            return Err(AppError::Forbidden("仅管理员可访问此操作".into()));
-        }
+        if user.role != "admin" { return Err(AppError::Forbidden("仅管理员可访问此操作".into())); }
         Ok(AdminUser(user))
     }
 }
 
 fn hash_password(password: &str) -> AppResult<String> {
-    if password.len() < 6 {
-        return Err(AppError::BadRequest("密码长度至少为 6 位".into()));
-    }
-    let salt = SaltString::generate(&mut OsRng);
+    if password.len() < 6 { return Err(AppError::BadRequest("密码长度至少为 6 位".into())); }
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|h| h.to_string())
         .map_err(|e| AppError::internal(format!("密码哈希失败: {e}")))
 }
 
 fn verify_password(password: &str, hash: &str) -> bool {
-    PasswordHash::new(hash)
-        .ok()
-        .is_some_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+    PasswordHash::new(hash).ok().is_some_and(|p| Argon2::default().verify_password(password.as_bytes(), &p).is_ok())
 }
 
 fn generate_random_token() -> String {
@@ -190,72 +150,44 @@ fn generate_random_token() -> String {
     hex::encode(buf)
 }
 
-fn hash_token(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
-}
+fn hash_token(token: &str) -> String { hex::encode(Sha256::digest(token.as_bytes())) }
 
 fn normalize_username(raw: &str) -> AppResult<String> {
     let u = raw.trim().to_ascii_lowercase();
-    if !(2..=32).contains(&u.len()) {
-        return Err(AppError::BadRequest("用户名长度需在 2–32 个字符之间".into()));
-    }
+    if !(2..=32).contains(&u.len()) { return Err(AppError::BadRequest("用户名长度需在 2–32 个字符之间".into())); }
     if !u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
         return Err(AppError::BadRequest("用户名仅支持字母、数字、下划线与连字符".into()));
     }
     Ok(u)
 }
 
-fn require_display_name(raw: &str) -> AppResult<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() { Err(AppError::BadRequest("显示名称不能为空".into())) } else { Ok(trimmed.into()) }
-}
-
-async fn insert_user(
-    db: &DbPool,
-    raw_username: &str,
-    raw_display_name: &str,
-    password: &str,
-    role: &str,
-    conflict_msg: &str,
-) -> AppResult<UserDto> {
-    let username = normalize_username(raw_username)?;
-    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE username = ?")
-        .bind(&username)
-        .fetch_optional(db)
-        .await?;
-    if exists.is_some() {
+async fn insert_user(db: &DbPool, req: &RegisterRequest, role: &str, conflict_msg: &str) -> AppResult<UserDto> {
+    let username = normalize_username(&req.username)?;
+    if sqlx::query_scalar::<_, i64>("SELECT 1 FROM users WHERE username = ?").bind(&username).fetch_optional(db).await?.is_some() {
         return Err(AppError::Conflict(conflict_msg.into()));
     }
-
-    let display_name = require_display_name(raw_display_name)?;
-    let password_hash = hash_password(password)?;
-    let id = Uuid::now_v7().to_string();
-    let now = Utc::now();
-    let reader_prefs_json = serde_json::to_string(&ReaderPrefs::default()).unwrap();
-
+    let user = UserDto {
+        id: Uuid::now_v7().to_string(), username,
+        display_name: require_non_empty(&req.display_name, "显示名称不能为空")?.into(),
+        password_hash: hash_password(&req.password)?, role: role.into(), is_active: true,
+        reader_prefs_json: serde_json::to_string(&ReaderPrefs::default()).unwrap(), created_at: Utc::now(),
+    };
     sqlx::query(
         "INSERT INTO users (id, username, display_name, password_hash, role, is_active, reader_prefs_json, created_at)
          VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
     )
-    .bind(&id).bind(&username).bind(&display_name).bind(&password_hash)
-    .bind(role).bind(&reader_prefs_json).bind(now)
-    .execute(db)
-    .await?;
-
-    Ok(UserDto { id, username, display_name, password_hash, role: role.into(), is_active: true, reader_prefs_json, created_at: now })
+    .bind(&user.id).bind(&user.username).bind(&user.display_name).bind(&user.password_hash)
+    .bind(&user.role).bind(&user.reader_prefs_json).bind(user.created_at)
+    .execute(db).await?;
+    Ok(user)
 }
 
 async fn create_session_cookie(state: &AppState, jar: CookieJar, user_id: &str) -> AppResult<CookieJar> {
-    let raw_token = generate_random_token();
-    let now = Utc::now();
-    let expires_at = now + Duration::days(SESSION_TTL_DAYS);
+    let (raw_token, now) = (generate_random_token(), Utc::now());
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?").bind(now).execute(&state.db).await;
-
     sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-        .bind(hash_token(&raw_token)).bind(user_id).bind(expires_at)
-        .execute(&state.db)
-        .await?;
-
+        .bind(hash_token(&raw_token)).bind(user_id).bind(now + Duration::days(SESSION_TTL_DAYS))
+        .execute(&state.db).await?;
     let mut cookie = Cookie::new(SESSION_COOKIE_NAME, raw_token);
     cookie.set_path("/");
     cookie.set_http_only(true);
@@ -268,95 +200,56 @@ async fn create_session_cookie(state: &AppState, jar: CookieJar, user_id: &str) 
 async fn lookup_session_user(db: &DbPool, raw_token: &str) -> AppResult<Option<UserDto>> {
     Ok(sqlx::query_as(
         "SELECT u.id, u.username, u.display_name, u.password_hash, u.role, u.is_active, u.reader_prefs_json, u.created_at
-         FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ?",
+         FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
     )
-    .bind(hash_token(raw_token))
-    .bind(Utc::now())
-    .fetch_optional(db)
-    .await?)
+    .bind(hash_token(raw_token)).bind(Utc::now()).fetch_optional(db).await?)
 }
 
-pub async fn auth_status(State(state): State<AppState>, jar: CookieJar) -> AppResult<Json<AuthStatusResponse>> {
+pub async fn auth_status(State(state): State<AppState>, jar: CookieJar) -> AppResult<Json<Value>> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await?;
-    if count == 0 {
-        return Ok(Json(AuthStatusResponse { needs_setup: true, user: None }));
-    }
+    if count == 0 { return Ok(Json(json!({ "needs_setup": true, "user": Value::Null }))); }
     let user = match jar.get(SESSION_COOKIE_NAME) {
-        Some(cookie) => lookup_session_user(&state.db, cookie.value()).await?.filter(|u| u.is_active),
+        Some(c) => lookup_session_user(&state.db, c.value()).await?.filter(|u| u.is_active),
         None => None,
     };
-    Ok(Json(AuthStatusResponse { needs_setup: false, user }))
+    Ok(Json(json!({ "needs_setup": false, "user": user })))
 }
 
-pub async fn auth_setup(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    Json(req): Json<RegisterRequest>,
-) -> AppResult<(CookieJar, Json<UserDto>)> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await?;
-    if count > 0 {
+pub async fn auth_setup(State(state): State<AppState>, jar: CookieJar, Json(req): Json<RegisterRequest>) -> AppResult<(CookieJar, Json<UserDto>)> {
+    if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users").fetch_one(&state.db).await? > 0 {
         return Err(AppError::Forbidden("系统已完成初始化，禁止重复创建初始管理员".into()));
     }
-    let user = insert_user(&state.db, &req.username, &req.display_name, &req.password, "admin", "该用户名已存在").await?;
-    let jar = create_session_cookie(&state, jar, &user.id).await?;
-    Ok((jar, Json(user)))
+    let user = insert_user(&state.db, &req, "admin", "该用户名已存在").await?;
+    Ok((create_session_cookie(&state, jar, &user.id).await?, Json(user)))
 }
 
-pub async fn auth_login(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    Json(req): Json<LoginRequest>,
-) -> AppResult<(CookieJar, Json<UserDto>)> {
-    let username = req.username.trim().to_ascii_lowercase();
+pub async fn auth_login(State(state): State<AppState>, jar: CookieJar, Json(req): Json<LoginRequest>) -> AppResult<(CookieJar, Json<UserDto>)> {
     let user: UserDto = sqlx::query_as("SELECT * FROM users WHERE username = ?")
-        .bind(username)
-        .fetch_optional(&state.db)
-        .await?
+        .bind(req.username.trim().to_ascii_lowercase()).fetch_optional(&state.db).await?
         .ok_or_else(|| AppError::Unauthorized("用户名或密码错误".into()))?;
-
-    if !verify_password(&req.password, &user.password_hash) {
-        return Err(AppError::Unauthorized("用户名或密码错误".into()));
-    }
-    if !user.is_active {
-        return Err(AppError::Forbidden("该账号已被管理员停用".into()));
-    }
-    let jar = create_session_cookie(&state, jar, &user.id).await?;
-    Ok((jar, Json(user)))
+    if !verify_password(&req.password, &user.password_hash) { return Err(AppError::Unauthorized("用户名或密码错误".into())); }
+    if !user.is_active { return Err(AppError::Forbidden("该账号已被管理员停用".into())); }
+    Ok((create_session_cookie(&state, jar, &user.id).await?, Json(user)))
 }
 
 pub async fn auth_logout(State(state): State<AppState>, jar: CookieJar) -> AppResult<(CookieJar, Json<OkResponse>)> {
-    if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
-        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-            .bind(hash_token(cookie.value()))
-            .execute(&state.db)
-            .await;
+    if let Some(c) = jar.get(SESSION_COOKIE_NAME) {
+        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(hash_token(c.value())).execute(&state.db).await;
     }
     let mut removal = Cookie::from(SESSION_COOKIE_NAME);
     removal.set_path("/");
     Ok((jar.remove(removal), Json(OkResponse { ok: true })))
 }
 
-pub async fn update_me(
-    State(state): State<AppState>,
-    AuthUser(mut user): AuthUser,
-    Json(req): Json<UpdateMeRequest>,
-) -> AppResult<Json<UserDto>> {
-    if let Some(dn) = req.display_name {
-        user.display_name = require_display_name(&dn)?;
-    }
+pub async fn update_me(State(state): State<AppState>, AuthUser(mut user): AuthUser, Json(req): Json<UpdateMeRequest>) -> AppResult<Json<UserDto>> {
+    if let Some(dn) = req.display_name { user.display_name = require_non_empty(&dn, "显示名称不能为空")?.into(); }
     if let Some(new_pw) = req.new_password.filter(|s| !s.is_empty()) {
         let cur = req.current_password.as_deref().ok_or_else(|| AppError::BadRequest("修改密码需提供当前密码".into()))?;
-        if !verify_password(cur, &user.password_hash) {
-            return Err(AppError::BadRequest("当前密码不正确".into()));
-        }
+        if !verify_password(cur, &user.password_hash) { return Err(AppError::BadRequest("当前密码不正确".into())); }
         user.password_hash = hash_password(&new_pw)?;
     }
-
     sqlx::query("UPDATE users SET display_name = ?, password_hash = ? WHERE id = ?")
-        .bind(&user.display_name).bind(&user.password_hash).bind(&user.id)
-        .execute(&state.db)
-        .await?;
+        .bind(&user.display_name).bind(&user.password_hash).bind(&user.id).execute(&state.db).await?;
     Ok(Json(user))
 }
 
@@ -372,11 +265,8 @@ pub async fn update_reader_prefs(
     Json(mut prefs): Json<ReaderPrefs>,
 ) -> AppResult<Json<ReaderPrefs>> {
     prefs.normalize();
-    let json = serde_json::to_string(&prefs).map_err(|e| AppError::internal(format!("序列化偏好失败: {e}")))?;
-    sqlx::query("UPDATE users SET reader_prefs_json = ? WHERE id = ?")
-        .bind(&json).bind(&user.id)
-        .execute(&state.db)
-        .await?;
+    let raw = serde_json::to_string(&prefs).map_err(|e| AppError::internal(format!("序列化偏好失败: {e}")))?;
+    sqlx::query("UPDATE users SET reader_prefs_json = ? WHERE id = ?").bind(&raw).bind(&user.id).execute(&state.db).await?;
     Ok(Json(prefs))
 }
 
@@ -384,82 +274,48 @@ pub async fn list_users(State(state): State<AppState>, AdminUser(_): AdminUser) 
     Ok(Json(sqlx::query_as("SELECT * FROM users ORDER BY created_at ASC").fetch_all(&state.db).await?))
 }
 
-pub async fn create_user(
-    State(state): State<AppState>,
-    AdminUser(_): AdminUser,
-    Json(req): Json<CreateUserRequest>,
-) -> AppResult<Json<UserDto>> {
+pub async fn create_user(State(state): State<AppState>, AdminUser(_): AdminUser, Json(req): Json<CreateUserRequest>) -> AppResult<Json<UserDto>> {
     let role = if req.role.as_deref() == Some("admin") { "admin" } else { "member" };
-    Ok(Json(insert_user(&state.db, &req.username, &req.display_name, &req.password, role, "该用户名已存在").await?))
+    Ok(Json(insert_user(&state.db, &req.base, role, "该用户名已存在").await?))
 }
 
 pub async fn update_user(
-    State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateUserRequest>,
+    State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>, Json(req): Json<UpdateUserRequest>,
 ) -> AppResult<Json<UserDto>> {
     let mut target: UserDto = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
-
-    if target.id == admin.id && req.is_active == Some(false) {
-        return Err(AppError::BadRequest("不能停用当前管理员自己".into()));
-    }
-    if let Some(dn) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        target.display_name = dn.to_string();
-    }
-    if let Some(is_active) = req.is_active {
-        target.is_active = is_active;
-    }
-    if let Some(pw) = req.reset_password.filter(|s| !s.is_empty()) {
-        target.password_hash = hash_password(&pw)?;
-    }
-
+        .bind(&id).fetch_optional(&state.db).await?.ok_or_else(|| AppError::NotFound("用户不存在".into()))?;
+    if target.id == admin.id && req.is_active == Some(false) { return Err(AppError::BadRequest("不能停用当前管理员自己".into())); }
+    if let Some(dn) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) { target.display_name = dn.into(); }
+    if let Some(active) = req.is_active { target.is_active = active; }
+    if let Some(pw) = req.reset_password.filter(|s| !s.is_empty()) { target.password_hash = hash_password(&pw)?; }
     sqlx::query("UPDATE users SET display_name = ?, is_active = ?, password_hash = ? WHERE id = ?")
-        .bind(&target.display_name).bind(target.is_active).bind(&target.password_hash).bind(&target.id)
-        .execute(&state.db)
-        .await?;
-
+        .bind(&target.display_name).bind(target.is_active).bind(&target.password_hash).bind(&target.id).execute(&state.db).await?;
     if !target.is_active {
         let _ = sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&target.id).execute(&state.db).await;
     }
     Ok(Json(target))
 }
 
-pub async fn create_invite(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<InviteResponse>> {
-    let token = generate_random_token();
-    let now = Utc::now();
+pub async fn create_invite(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<Value>> {
+    let (token, now) = (generate_random_token(), Utc::now());
     let _ = sqlx::query("DELETE FROM invites WHERE expires_at <= ?").bind(now).execute(&state.db).await;
     sqlx::query("INSERT INTO invites (token_hash, expires_at) VALUES (?, ?)")
-        .bind(hash_token(&token)).bind(now + Duration::days(INVITE_TTL_DAYS))
-        .execute(&state.db)
-        .await?;
-    Ok(Json(InviteResponse { token }))
+        .bind(hash_token(&token)).bind(now + Duration::days(INVITE_TTL_DAYS)).execute(&state.db).await?;
+    Ok(Json(json!({ "token": token })))
 }
 
-pub async fn check_invite(State(state): State<AppState>, Path(token): Path<String>) -> AppResult<Json<InviteCheckResponse>> {
+pub async fn check_invite(State(state): State<AppState>, Path(token): Path<String>) -> AppResult<Json<Value>> {
     let valid: Option<i64> = sqlx::query_scalar("SELECT 1 FROM invites WHERE token_hash = ? AND expires_at > ?")
-        .bind(hash_token(&token)).bind(Utc::now())
-        .fetch_optional(&state.db)
-        .await?;
-    Ok(Json(InviteCheckResponse { valid: valid.is_some() }))
+        .bind(hash_token(&token)).bind(Utc::now()).fetch_optional(&state.db).await?;
+    Ok(Json(json!({ "valid": valid.is_some() })))
 }
 
 pub async fn accept_invite(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    Path(token): Path<String>,
-    Json(req): Json<RegisterRequest>,
+    State(state): State<AppState>, jar: CookieJar, Path(token): Path<String>, Json(req): Json<RegisterRequest>,
 ) -> AppResult<(CookieJar, Json<UserDto>)> {
-    let token_hash = hash_token(&token);
-    let now = Utc::now();
+    let (token_hash, now) = (hash_token(&token), Utc::now());
     let exp: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT expires_at FROM invites WHERE token_hash = ?")
-        .bind(&token_hash)
-        .fetch_optional(&state.db)
-        .await?;
+        .bind(&token_hash).fetch_optional(&state.db).await?;
     match exp {
         None => return Err(AppError::NotFound("邀请链接无效或已过期".into())),
         Some(e) if e <= now => {
@@ -468,11 +324,9 @@ pub async fn accept_invite(
         }
         Some(_) => {}
     }
-
-    let user = insert_user(&state.db, &req.username, &req.display_name, &req.password, "member", "该用户名已被占用").await?;
+    let user = insert_user(&state.db, &req, "member", "该用户名已被占用").await?;
     let _ = sqlx::query("DELETE FROM invites WHERE token_hash = ?").bind(&token_hash).execute(&state.db).await;
-    let jar = create_session_cookie(&state, jar, &user.id).await?;
-    Ok((jar, Json(user)))
+    Ok((create_session_cookie(&state, jar, &user.id).await?, Json(user)))
 }
 
 #[cfg(test)]

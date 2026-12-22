@@ -1,7 +1,9 @@
+use axum::body::Body;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::epub::EpubError;
@@ -11,22 +13,20 @@ pub struct OkResponse {
     pub ok: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChapterHrefQuery {
+    pub href: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("{0}")]
-    BadRequest(String),
-    #[error("{0}")]
-    Unauthorized(String),
-    #[error("{0}")]
-    Forbidden(String),
-    #[error("{0}")]
-    NotFound(String),
-    #[error("{0}")]
-    Conflict(String),
-    #[error("Database error: {0}")]
-    Db(#[from] sqlx::Error),
-    #[error("Internal error: {0}")]
-    Internal(String),
+    #[error("{0}")] BadRequest(String),
+    #[error("{0}")] Unauthorized(String),
+    #[error("{0}")] Forbidden(String),
+    #[error("{0}")] NotFound(String),
+    #[error("{0}")] Conflict(String),
+    #[error("Database error: {0}")] Db(#[from] sqlx::Error),
+    #[error("Internal error: {0}")] Internal(String),
 }
 
 impl AppError {
@@ -78,3 +78,18 @@ impl IntoResponse for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+pub fn require_non_empty<'a>(val: &'a str, msg: &str) -> AppResult<&'a str> {
+    let s = val.trim();
+    if s.is_empty() { Err(AppError::BadRequest(msg.into())) } else { Ok(s) }
+}
+
+pub fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+pub fn bytes_response(body: impl Into<Body>, mime: &str, cache: Option<&str>) -> AppResult<Response> {
+    let mut b = Response::builder().status(StatusCode::OK).header(CONTENT_TYPE, mime);
+    if let Some(c) = cache { b = b.header(CACHE_CONTROL, c); }
+    b.body(body.into()).map_err(|e| AppError::internal(e.to_string()))
+}

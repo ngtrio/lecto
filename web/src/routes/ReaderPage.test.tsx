@@ -4,7 +4,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api/client';
 import { READER_THEMES } from '@/lib/reader-engine';
-import { useReaderStore } from '@/stores/readerStore';
 import { useUiStore } from '@/stores/uiStore';
 import { ReaderPage } from './ReaderPage';
 
@@ -27,7 +26,19 @@ function installMatchMedia(matches: boolean) {
   });
 }
 
-describe('ReaderPage mobile adaptation', () => {
+const PRE_TRANSLATED_HTML =
+  '<div class="lecto-pair" data-lecto-pair="0" data-lecto-tag="p" data-lecto-has-tr="1">' +
+  '<div class="lecto-orig" data-lecto-block="0" data-lecto-hash="h0" data-lecto-tag="p"><p>Fear is the mind-killer.</p></div>' +
+  '<div class="lecto-tr" data-lecto-tr="1" data-block-index="0" data-lecto-tag="p" data-has-text="1">恐惧是思维杀手。</div>' +
+  '</div>';
+
+const UNTRANSLATED_HTML =
+  '<div class="lecto-pair" data-lecto-pair="0" data-lecto-tag="p" data-lecto-has-tr="0">' +
+  '<div class="lecto-orig" data-lecto-block="0" data-lecto-hash="h0" data-lecto-tag="p"><p>Fear is the mind-killer.</p></div>' +
+  '<div class="lecto-tr" data-lecto-tr="1" data-block-index="0" data-lecto-tag="p" data-has-text="0"></div>' +
+  '</div>';
+
+describe('ReaderPage mobile adaptation & bilingual rendering', () => {
   beforeEach(() => {
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     installMatchMedia(true);
@@ -85,14 +96,15 @@ describe('ReaderPage mobile adaptation', () => {
       section_index: 0,
       section_count: 1,
       title: 'Chapter 1',
-      html: '<p data-lecto-block="0" data-lecto-tag="p" data-lecto-hash="h0">Fear is the mind-killer.</p>',
+      html: PRE_TRANSLATED_HTML,
       blocks: [{ block_index: 0, unit_count: 4 }],
       footnotes: {},
       total_units: 4,
       unit: '词',
       prev_href: null,
       next_href: null,
-    });
+      translated_count: 1,
+    } as Awaited<ReturnType<typeof api.getChapterContent>>);
     vi.spyOn(api, 'getChapterTranslations').mockResolvedValue({
       blocks: [{ block_index: 0, source_hash: 'h0', translated_text: '恐惧是思维杀手。' }],
     });
@@ -102,9 +114,10 @@ describe('ReaderPage mobile adaptation', () => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
     document.head.innerHTML = '';
+    delete document.documentElement.dataset.readerTheme;
   });
 
-  it('renders mobile bottom bar, mounts optical console outside header, toggles chrome cleanly, and syncs theme-color', async () => {
+  it('renders pre-translated HTML without extra translations fetch, mounts optical console outside header, toggles chrome, handles selection HUD, and syncs theme-color', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -119,19 +132,24 @@ describe('ReaderPage mobile adaptation', () => {
     });
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
 
-    // theme-color syncs to the active reader theme
+    // Server already delivered translated HTML -> no redundant /chapters/translations request
+    expect(api.getChapterTranslations).not.toHaveBeenCalled();
+
+    // theme-color and :root[data-reader-theme] sync to active reader theme
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(READER_THEMES.night.bg);
+    expect(document.documentElement.dataset.readerTheme).toBe('night');
 
     // Desktop Vernier ruler is hidden; mobile bottom bar is present
     expect(host.querySelector('aside[aria-label="本章游标刻度尺与划线时间轴"]')).toBeNull();
     expect(host.querySelector('[aria-label="阅读进度与双语模式栏"]')).not.toBeNull();
     expect(host.querySelector('input[aria-label="本章阅读进度"]')).not.toBeNull();
 
-    // Tapping a veiled translation does not hide mobile chrome
+    // Tapping a veiled translation unveils it without hiding mobile chrome
     const header = host.querySelector('header')!;
     const tr = host.querySelector<HTMLElement>('.lecto-tr')!;
     await act(async () => { tr.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     expect(header.className).toContain('translate-y-0');
+    expect(host.querySelector('.lecto-pair')?.getAttribute('data-unveiled')).toBe('1');
 
     // Tapping original text hides mobile chrome and shows ambient restore button
     const orig = host.querySelector<HTMLElement>('[data-lecto-block="0"]')!;
@@ -150,31 +168,85 @@ describe('ReaderPage mobile adaptation', () => {
     expect(host.textContent).toContain('OPTICAL CONSOLE');
     expect(header.textContent).not.toContain('OPTICAL CONSOLE');
 
-    // Close console and open selection dock -> 5 color dots + action buttons present
+    // Close console and trigger real DOM text selection -> Selection HUD with 5 color dots + AI lookup
     await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="关闭排版面板"]')!.click(); });
+    const pText = orig.querySelector('p')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(pText, 0);
+    range.setEnd(pText, 4);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
     await act(async () => {
-      useReaderStore.setState({
-        selection: {
-          spineHref: 'ch1.xhtml',
-          chapterTitle: 'Chapter 1',
-          anchor: 'b:0:0-b:0:4',
-          blockIndex: 0,
-          quotedText: 'Fear',
-          prefixContext: '',
-          suffixContext: ' is',
-          sentenceContext: 'Fear is the mind-killer.',
-          rect: { left: 20, top: 100, right: 60, bottom: 120, width: 40, height: 20 },
-          highlightId: null,
-          color: 'yellow',
-          initialNote: '',
-        },
-      });
+      document.dispatchEvent(new Event('selectionchange'));
+      await new Promise((r) => setTimeout(r, 260));
     });
     expect(host.querySelectorAll('button[aria-label^="高亮："]').length).toBe(5);
     expect(host.textContent).toContain('AI 释义');
 
-    // Unmounting restores app theme-color
+    // Unmounting restores app theme-color & clears :root readerTheme
     await act(async () => { root.unmount(); });
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#FAF8F4');
+    expect(document.documentElement.dataset.readerTheme).toBeUndefined();
+  });
+
+  it('fetches and patches live translations when chapter HTML has untranslated blocks', async () => {
+    vi.spyOn(api, 'getChapterContent').mockResolvedValue({
+      spine_href: 'ch1.xhtml',
+      section_index: 0,
+      section_count: 1,
+      title: 'Chapter 1',
+      html: UNTRANSLATED_HTML,
+      blocks: [{ block_index: 0, unit_count: 4 }],
+      footnotes: {},
+      total_units: 4,
+      unit: '词',
+      prev_href: null,
+      next_href: null,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <ReaderPage />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+    expect(api.getChapterTranslations).toHaveBeenCalledWith('book-1', 'ch1.xhtml');
+    const tr = host.querySelector<HTMLElement>('.lecto-tr')!;
+    expect(tr.getAttribute('data-has-text')).toBe('1');
+    expect(tr.textContent).toBe('恐惧是思维杀手。');
+
+    // Keyboard shortcuts: 1 -> original, 3 -> translated, c -> TOC drawer, Escape -> closes drawer
+    const readerRoot = host.querySelector<HTMLElement>('.lecto-reader-root')!;
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '1' })); });
+    expect(readerRoot.getAttribute('data-mode')).toBe('original');
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '3' })); });
+    expect(readerRoot.getAttribute('data-mode')).toBe('translated');
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c' })); });
+    expect(host.querySelector('aside[aria-label="阅读器索引与笔记抽屉"]')).not.toBeNull();
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(host.querySelector('aside[aria-label="阅读器索引与笔记抽屉"]')).toBeNull();
+
+    // Mobile downward scroll > 96px auto-hides chrome; programmatic scrub does not re-hide after restoring
+    const scroller = host.querySelector<HTMLElement>('.lecto-reader-scroller')!;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    const header = host.querySelector('header')!;
+    scroller.scrollTop = 200;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(header.className).toContain('-translate-y-full');
+
+    await act(async () => { root.unmount(); });
   });
 });

@@ -6,7 +6,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 
 use crate::error::{AppError, AppResult};
-use crate::storage::{BookRef, OpfSidecar};
 
 pub type DbPool = SqlitePool;
 
@@ -26,31 +25,6 @@ pub struct BookRow {
     pub isbn: String,
     pub chapter_count: i32,
     pub created_at: DateTime<Utc>,
-}
-
-impl BookRow {
-    pub fn as_ref(&self) -> BookRef<'_> {
-        BookRef {
-            id: &self.id,
-            storage_dir: &self.storage_dir,
-            epub_filename: &self.epub_filename,
-            cover_filename: self.cover_filename.as_deref(),
-        }
-    }
-
-    pub(crate) fn opf_sidecar(&self) -> OpfSidecar<'_> {
-        OpfSidecar {
-            id: &self.id,
-            title: &self.title,
-            authors: &self.authors,
-            language: &self.language,
-            description: &self.description,
-            publisher: &self.publisher,
-            isbn: &self.isbn,
-            created_at: self.created_at,
-            cover_filename: self.cover_filename.as_deref(),
-        }
-    }
 }
 
 pub async fn load_book(db: &DbPool, id: &str) -> AppResult<BookRow> {

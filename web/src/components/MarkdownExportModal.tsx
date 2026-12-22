@@ -4,17 +4,7 @@ import { api } from '@/lib/api/client';
 import { useUiStore } from '@/stores/uiStore';
 import { Modal } from './shared';
 
-export function MarkdownExportModal({
-  bookId,
-  bookTitle,
-  open,
-  onClose,
-}: {
-  bookId: string;
-  bookTitle: string;
-  open: boolean;
-  onClose: () => void;
-}) {
+export function MarkdownExportModal({ bookId, bookTitle, open, onClose }: { bookId: string; bookTitle: string; open: boolean; onClose: () => void }) {
   const pushToast = useUiStore((s) => s.pushToast);
   const { data: markdown, isLoading, error } = useQuery({
     queryKey: ['highlights-export-md', bookId],
@@ -24,12 +14,8 @@ export function MarkdownExportModal({
 
   const handleCopy = async () => {
     if (!markdown) return;
-    try {
-      await navigator.clipboard.writeText(markdown);
-      pushToast('已复制 Obsidian Markdown 到剪贴板', 'success');
-    } catch {
-      pushToast('剪贴板复制失败，请手动选中复制', 'error');
-    }
+    try { await navigator.clipboard.writeText(markdown); pushToast('已复制 Obsidian Markdown 到剪贴板', 'success'); }
+    catch { pushToast('剪贴板复制失败，请手动选中复制', 'error'); }
   };
 
   const handleDownload = () => {
@@ -50,26 +36,18 @@ export function MarkdownExportModal({
       maxWidth="max-w-[600px]"
       footer={
         <>
-          <button type="button" disabled={!markdown} onClick={handleCopy} className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50 sm:flex-none sm:py-1.5">
-            <Copy className="h-3.5 w-3.5" /> 复制 Markdown
-          </button>
-          <button type="button" disabled={!markdown} onClick={handleDownload} className="lecto-btn-ink inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-3.5 py-2 text-[12.5px] font-medium hover:opacity-90 disabled:opacity-50 sm:flex-none sm:py-1.5">
-            <Download className="h-3.5 w-3.5" /> 下载 .md 文件
-          </button>
+          <button type="button" disabled={!markdown} onClick={handleCopy} className="lecto-btn flex-1 py-2 sm:flex-none sm:py-1.5"><Copy className="h-3.5 w-3.5" /> 复制 Markdown</button>
+          <button type="button" disabled={!markdown} onClick={handleDownload} className="lecto-btn-primary flex-1 py-2 sm:flex-none sm:py-1.5"><Download className="h-3.5 w-3.5" /> 下载 .md 文件</button>
         </>
       }
     >
-      <p className="mb-3 text-[12.5px] text-[var(--ink-secondary)]">
-        含 YAML Frontmatter 与按章节分组的引文/批注，可直接复制或拖入 Obsidian Vault 使用。
-      </p>
+      <p className="mb-3 text-[12.5px] text-[var(--ink-secondary)]">含 YAML Frontmatter 与按章节分组的引文/批注，可直接复制或拖入 Obsidian Vault 使用。</p>
       {isLoading ? (
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-12 text-center text-[13px] text-[var(--ink-muted)]">正在生成 Markdown 预览…</div>
       ) : error ? (
         <div className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-4 py-3 text-[13px] text-[var(--danger)]">{(error as Error).message}</div>
       ) : (
-        <pre className="max-h-[48dvh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] sm:max-h-[420px]">
-          {markdown}
-        </pre>
+        <pre className="max-h-[48dvh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)] sm:max-h-[420px]">{markdown}</pre>
       )}
     </Modal>
   );
