@@ -5,15 +5,14 @@ const TONE_BG: Record<string, string> = { error: 'var(--danger)', success: 'var(
 export function ToastHost() {
   const { toasts, dismissToast } = useUiStore();
   if (!toasts.length) return null;
-
   return (
     <div className="pointer-events-none fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-[70] flex flex-col items-center gap-2 sm:inset-x-auto sm:right-4 sm:top-4 sm:max-w-sm sm:items-end">
       {toasts.map((t) => (
         <div
           key={t.id}
           onClick={() => dismissToast(t.id)}
-          className="pointer-events-auto max-w-full cursor-pointer break-words rounded-lg border px-3.5 py-2 text-[13px] shadow-lg transition"
-          style={{ background: (t.tone && TONE_BG[t.tone]) ?? '#23201C', color: '#FAF8F4', borderColor: 'rgba(255,255,255,0.12)' }}
+          className="pointer-events-auto max-w-full cursor-pointer break-words rounded-lg border border-white/12 px-3.5 py-2 text-[13px] text-[#FAF8F4] shadow-lg transition"
+          style={{ background: TONE_BG[t.tone] ?? '#23201C' }}
         >
           {t.message}
         </div>
