@@ -642,9 +642,20 @@ async fn streaming_reader_manifest_sanitized_chapter_and_safe_assets() {
     let chapter = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/content?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
     assert_eq!((&chapter["section_index"], &chapter["section_count"]), (&json!(1), &json!(3)));
     assert_eq!((&chapter["prev_href"], &chapter["next_href"]), (&json!("cover.xhtml"), &json!("text/ch02.xhtml")));
-    assert_eq!(chapter["blocks"].as_array().unwrap().len(), 3);
+    assert_eq!((&chapter["blocks"].as_array().unwrap().len(), &chapter["translated_count"]), (&3, &json!(0)));
     let html = chapter["html"].as_str().unwrap();
-    assert!(html.contains("data-lecto-block=\"0\"") && html.contains("data-lecto-block=\"2\""));
+    assert!(html.contains(r#"<div class="lecto-pair" data-lecto-pair="0" data-lecto-tag="h1" data-lecto-has-tr="0"><div class="lecto-orig" data-lecto-block="0""#));
+    assert!(html.contains(r#"<div class="lecto-tr" data-lecto-tr="1" data-block-index="2" data-lecto-tag="p" data-has-text="0"></div>"#));
+
+    // After translating ch01, GET /chapters/content returns pre-filled bilingual HTML + translated_count == 3
+    h.configure_ai("sk-stream-key-1234").await;
+    assert_eq!(h.req(Method::POST, "/api/v1/admin/translation-jobs", &h.admin_cookie, Some(json!({"book_id": book_id, "target_chapters": ["text/ch01.xhtml"]}))).await.status(), StatusCode::OK);
+    let _ = h.wait_for_job(&book_id, &["completed"]).await;
+    let tr_chapter = read_json(h.req(Method::GET, &format!("/api/v1/books/{book_id}/chapters/content?href=text/ch01.xhtml"), &h.member_cookie, None).await).await;
+    assert_eq!(tr_chapter["translated_count"], 3);
+    let tr_html = tr_chapter["html"].as_str().unwrap();
+    assert!(tr_html.contains(r#"data-lecto-pair="0" data-lecto-tag="h1" data-lecto-has-tr="1""#));
+    assert!(tr_html.contains(r#"data-block-index="1" data-lecto-tag="p" data-has-text="1">译文：Before dawn broke"#));
 
     let img_resp = h.req(Method::GET, &format!("/api/v1/books/{book_id}/assets/images/cover.png"), &h.member_cookie, None).await;
     assert_eq!(img_resp.status(), StatusCode::OK);
