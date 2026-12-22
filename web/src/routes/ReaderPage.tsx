@@ -1,6 +1,6 @@
 import {
   memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type ComponentType, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject,
 } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -15,7 +15,7 @@ import {
   APP_THEME_COLORS, HighlightsList, jobProgress, setDocumentThemeColor, TocTree, useToastMutation,
 } from '@/components/shared';
 import {
-  api, type ChapterContentDto, type HighlightDto, type ReaderPrefs, type TranslationJobDto,
+  api, type HighlightDto, type ReaderPrefs, type TranslationJobDto,
 } from '@/lib/api/client';
 import { streamLookup } from '@/lib/api/sse';
 import {
@@ -27,12 +27,11 @@ import {
   type ActiveHighlightEntry, type BilingualMode, type BlockSnapshot, type ChapterDomIndex,
   type FootnoteClickEvent, type HighlightColor, type ImageClickEvent, type NavScrollTarget,
   type ReaderFont, type ReaderHighlight, type ReaderLayout, type ReaderLocator,
-  type ReaderMargin, type ReaderTheme, type TextSelectionEvent, type TocItem, type ViewportRect,
+  type ReaderMargin, type ReaderTheme, type TextSelectionEvent, type ViewportRect,
 } from '@/lib/reader-engine';
 import { useUiStore } from '@/stores/uiStore';
 
 type DrawerTab = 'toc' | 'highlights' | 'glossary' | 'console';
-type BilingualChapterDto = ChapterContentDto & { translated_count?: number };
 interface SelectionState extends TextSelectionEvent {
   highlightId: string | null;
   color: HighlightColor;
@@ -43,11 +42,6 @@ type ActiveOverlay =
   | { kind: 'footnote'; data: FootnoteClickEvent }
   | { kind: 'lightbox'; data: ImageClickEvent }
   | { kind: 'selection'; data: SelectionState };
-
-// Accepts app-fe's extended TocTree props while keeping standalone pre-merge typecheck green.
-const ReaderTocTree = TocTree as ComponentType<{
-  items: TocItem[]; cachedSet?: Set<string>; onSelect: (href: string) => void; searchable?: boolean; currentHref?: string;
-}>;
 
 const DEFAULT_PREFS: ReaderPrefs = {
   theme: 'paper', font: 'serif', font_size: 18, line_height: 1.78, layout: 'scroll', margin: 'medium',
@@ -249,14 +243,13 @@ export function ReaderPage() {
   }, [bookDetail, manifest, resolveHref, search.anchor, search.href]);
 
   const effectiveHref = navHref && navHref.bookId === bookId ? navHref.href : (initialTarget?.href ?? null);
-  const { data: chapterRaw, error: chapterError } = useQuery({
+  const { data: chapter, error: chapterError } = useQuery({
     queryKey: ['chapter-content', bookId, effectiveHref],
     queryFn: () => api.getChapterContent(bookId, effectiveHref!),
     enabled: Boolean(effectiveHref),
     staleTime: 5 * 60_000,
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === bookId ? prev : undefined),
   });
-  const chapter = chapterRaw as BilingualChapterDto | undefined;
   const currentSpineHref = normalizeRelHref(chapter?.spine_href ?? '');
 
   // Live translation fetch & polling via TanStack Query — skipped completely when server HTML is already translated
@@ -976,7 +969,7 @@ export function ReaderPage() {
             </div>
             <div className="flex-1 overflow-y-auto px-4 py-4 select-text md:px-5">
               {activeDrawer === 'toc' && (
-                <ReaderTocTree items={manifest?.toc ?? []} currentHref={currentSpineHref} cachedSet={cachedHrefSet} searchable onSelect={(href) => { recordUndoSnapshot(); navigateTo(href); setActiveDrawer(null); }} />
+                <TocTree items={manifest?.toc ?? []} currentHref={currentSpineHref} cachedSet={cachedHrefSet} searchable onSelect={(href) => { recordUndoSnapshot(); navigateTo(href); setActiveDrawer(null); }} />
               )}
               {activeDrawer === 'highlights' && (
                 <HighlightsList
