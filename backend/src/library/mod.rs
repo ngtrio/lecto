@@ -158,7 +158,7 @@ pub async fn update_book(
     State(state): State<AppState>, AdminUser(_): AdminUser, Path(id): Path<String>, Json(req): Json<UpdateBookRequest>,
 ) -> AppResult<Json<OkResponse>> {
     let mut book = load_book(&state.db, &id).await?;
-    if let Some(title) = req.title { book.title = require_non_empty(&title, "书名不能为空")?.into(); }
+    if let Some(title) = req.title { book.title = require_non_empty(&title, "书名不能为空")?; }
     for (dst, val) in [
         (&mut book.authors, req.authors), (&mut book.language, req.language),
         (&mut book.description, req.description), (&mut book.publisher, req.publisher), (&mut book.isbn, req.isbn),

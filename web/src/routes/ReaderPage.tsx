@@ -23,7 +23,7 @@ import {
   computeHighlightRatios, computeLocator, countRenderedTranslations, dispatchArticleClick,
   HIGHLIGHT_COLOR_KEYS, HIGHLIGHT_COLORS, indexChapterDom, MARGIN_MAX_WIDTH, normalizeRelHref,
   readArticleSelection, READER_FONT_PAIRS, READER_THEME_LIST, READER_THEMES,
-  renderChapterHighlights, restoreVisibleBlockSnapshot, scrollToNavTarget, scrollToProgression,
+  renderChapterHighlights, restoreVisibleBlockSnapshot, sanitizeChapterHtml, scrollToNavTarget, scrollToProgression,
   type ActiveHighlightEntry, type BilingualMode, type BlockSnapshot, type ChapterDomIndex,
   type FootnoteClickEvent, type HighlightColor, type ImageClickEvent, type NavScrollTarget,
   type ReaderFont, type ReaderHighlight, type ReaderLayout, type ReaderLocator,
@@ -147,7 +147,7 @@ function ModeTabs({ mode, onSelect, className = '', btnClassName = '' }: {
 
 /** Memoized HTML host so unrelated React state never overwrites article DOM (preserving veil, selection & live patches). */
 const ChapterArticle = memo(function ChapterArticle({ articleRef, html }: { articleRef: RefObject<HTMLElement | null>; html: string }) {
-  const markup = useMemo(() => ({ __html: html }), [html]);
+  const markup = useMemo(() => ({ __html: sanitizeChapterHtml(html) }), [html]);
   return <article ref={articleRef} className="lecto-reader-article" dangerouslySetInnerHTML={markup} />;
 });
 
@@ -1339,13 +1339,14 @@ function FootnoteHudCard({ footnote, isMobile, onClose }: { footnote: FootnoteCl
     () => (isMobile ? {} : floatingCardStyle(footnote.rect, 368, { placeBelow: footnote.rect.top < 220, bottomReserve: 200, gap: 10 })),
     [footnote.rect, isMobile],
   );
+  const markup = useMemo(() => ({ __html: sanitizeChapterHtml(footnote.html) }), [footnote.html]);
   return (
     <div onClick={(e) => e.stopPropagation()} style={posStyle} className="fixed inset-x-0 bottom-0 z-60 rounded-t-xl border-t-2 border-t-[var(--r-accent)] bg-[var(--r-elevated)] p-4 pb-[calc(env(safe-area-inset-bottom)+16px)] text-[var(--r-ink)] shadow-2xl backdrop-blur-xl md:inset-x-auto md:bottom-auto md:rounded-none md:border md:border-[var(--r-hairline-strong)] md:border-l-2 md:border-l-[var(--r-accent)] md:pb-4">
       <div className="font-r-mono mb-2 flex items-center justify-between text-[10px] tracking-[0.14em] text-[var(--r-accent)] uppercase">
         <span>ANNOTATION // NOTE</span>
         <button type="button" aria-label="关闭脚注" onClick={onClose} className="-mr-1.5 inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--r-muted)] hover:text-[var(--r-ink)] md:mr-0 md:h-auto md:w-auto"><X className="h-4 w-4 md:h-3.5 md:w-3.5" /></button>
       </div>
-      <div className="font-r-orig max-h-[45dvh] overflow-y-auto text-[13.5px] leading-[1.7] text-[var(--r-tr)] select-text md:max-h-[38vh] [&_p]:mb-2 [&_p:last-child]:mb-0" dangerouslySetInnerHTML={{ __html: footnote.html }} />
+      <div className="font-r-orig max-h-[45dvh] overflow-y-auto text-[13.5px] leading-[1.7] text-[var(--r-tr)] select-text md:max-h-[38vh] [&_p]:mb-2 [&_p:last-child]:mb-0" dangerouslySetInnerHTML={markup} />
     </div>
   );
 }

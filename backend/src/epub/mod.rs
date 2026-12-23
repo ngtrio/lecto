@@ -1,5 +1,5 @@
 //! Read-only EPUB parsing backed by `rbook`, deterministic HTML5 `TranslatableBlock`
-//! extraction, sanitized chapter streaming, and translation preflight.
+//! extraction, bilingual chapter rendering, and translation preflight.
 
 pub mod render;
 
@@ -346,6 +346,7 @@ pub(super) fn is_dropped_subtree_tag(tag: &str) -> bool {
     const DROPPED: &[&str] = &[
         "script", "style", "noscript", "template", "head", "link", "meta", "base",
         "iframe", "object", "embed", "applet", "foreignobject", "form", "input", "button", "textarea", "select", "option",
+        "annotation", "annotation-xml",
     ];
     DROPPED.contains(&tag)
 }

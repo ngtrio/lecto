@@ -80,6 +80,9 @@ pub struct BookTranslationDoc {
 impl BookTranslationDoc {
     pub fn is_empty(&self) -> bool { self.glossary.is_empty() && self.chapters.values().all(Vec::is_empty) }
     pub fn cached_chapters_count(&self) -> usize { self.chapters.values().filter(|v| !v.is_empty()).count() }
+    pub fn chapter_block_map(&self, href: &str) -> HashMap<i32, &StoredBlock> {
+        self.chapters.get(&normalize_rel_href(href)).map(|list| list.iter().map(|b| (b.i, b)).collect()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

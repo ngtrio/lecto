@@ -168,7 +168,7 @@ async fn insert_user(db: &DbPool, req: &RegisterRequest, role: &str, conflict_ms
     }
     let user = UserDto {
         id: Uuid::now_v7().to_string(), username,
-        display_name: require_non_empty(&req.display_name, "显示名称不能为空")?.into(),
+        display_name: require_non_empty(&req.display_name, "显示名称不能为空")?,
         password_hash: hash_password(&req.password)?, role: role.into(), is_active: true,
         reader_prefs_json: serde_json::to_string(&ReaderPrefs::default()).unwrap(), created_at: Utc::now(),
     };
@@ -242,7 +242,7 @@ pub async fn auth_logout(State(state): State<AppState>, jar: CookieJar) -> AppRe
 }
 
 pub async fn update_me(State(state): State<AppState>, AuthUser(mut user): AuthUser, Json(req): Json<UpdateMeRequest>) -> AppResult<Json<UserDto>> {
-    if let Some(dn) = req.display_name { user.display_name = require_non_empty(&dn, "显示名称不能为空")?.into(); }
+    if let Some(dn) = req.display_name { user.display_name = require_non_empty(&dn, "显示名称不能为空")?; }
     if let Some(new_pw) = req.new_password.filter(|s| !s.is_empty()) {
         let cur = req.current_password.as_deref().ok_or_else(|| AppError::BadRequest("修改密码需提供当前密码".into()))?;
         if !verify_password(cur, &user.password_hash) { return Err(AppError::BadRequest("当前密码不正确".into())); }

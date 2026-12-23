@@ -1,3 +1,4 @@
+import DOMPurify from 'dompurify';
 import type { BookManifestDto, ChapterContentDto, TranslatedBlockDto } from '@/lib/api/client';
 import {
   extractSelectionContext, findContainingBlockElement, isInsideTranslation,
@@ -12,6 +13,16 @@ import {
 } from './types';
 
 export const MARGIN_MAX_WIDTH: Record<ReaderMargin, string> = { narrow: '740px', medium: '640px', wide: '560px' };
+
+const SANITIZE_CONFIG = {
+  USE_PROFILES: { html: true, svg: true, mathMl: true },
+  FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option'],
+  FORBID_ATTR: ['style'],
+  ADD_ATTR: ['target'],
+};
+
+/** Sanitizes server-rendered bilingual EPUB HTML/SVG/MathML via DOMPurify's built-in profiles. */
+export const sanitizeChapterHtml = (html: string): string => DOMPurify.sanitize(html, SANITIZE_CONFIG);
 
 export interface ChapterDomIndex { blocks: Map<number, HTMLElement>; unitPrefix: number[]; totalUnits: number }
 export interface BlockSnapshot { el: HTMLElement; topOffset: number }

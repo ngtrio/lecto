@@ -7,6 +7,7 @@ import {
   indexChapterDom,
   pairHost,
   renderChapterHighlights,
+  sanitizeChapterHtml,
   scrollToProgression,
 } from './readerDom';
 
@@ -178,5 +179,60 @@ describe('readerDom helpers', () => {
     );
     expect(locator.progression).toBeCloseTo(0.5);
     expect(locator.chapterTotalCount).toBe(600);
+  });
+
+  it('sanitizes chapter HTML with DOMPurify while preserving bilingual DOM, links, images, SVG, and MathML', () => {
+    const dirty = `
+      <div class="lecto-pair" data-lecto-pair="0" data-lecto-tag="p" data-lecto-has-tr="1">
+        <div class="lecto-orig" data-lecto-block="0" data-lecto-hash="h0" data-lecto-tag="p">
+          <p data-lecto-align="center" style="color:red" onclick="alert(1)">
+            Read <a href="#fn1" data-lecto-href="Text/ch01.xhtml#fn1" data-lecto-noteref="fn1">note</a>,
+            <a href="https://example.com" target="_blank" rel="noopener noreferrer">ext</a>,
+            <a href="javascript:alert(2)">bad</a>.
+          </p>
+        </div>
+        <div class="lecto-tr" data-lecto-tr="1" data-block-index="0" data-lecto-tag="p" data-has-text="1">译文</div>
+      </div>
+      <span data-lecto-pagebreak="12" id="pg12"></span>
+      <img src="/api/v1/books/b1/assets/Images/fig%201.png" alt="Figure" loading="lazy" decoding="async" onerror="alert(3)">
+      <svg viewBox="0 0 100 100">
+        <defs><clipPath id="c1"><rect width="10" height="10"></rect></clipPath></defs>
+        <image href="/api/v1/books/b1/assets/Images/cover.jpg"></image>
+        <script>evil()</script>
+        <animate attributeName="x" onbegin="alert(4)"></animate>
+        <foreignObject><body><script>evil()</script></body></foreignObject>
+      </svg>
+      <math display="block"><mfrac><mi>a</mi><mi>b</mi></mfrac><maction actiontype="statusline">bad</maction></math>
+      <style>body { color: red; }</style>
+      <iframe src="https://evil.test"></iframe>
+      <form><input value="x"><button>Submit</button></form>
+    `;
+
+    const clean = sanitizeChapterHtml(dirty);
+    const box = document.createElement('div');
+    box.innerHTML = clean;
+
+    // Preserves bilingual contract, links, lazy images, SVG, and MathML
+    expect(box.querySelector('.lecto-pair[data-lecto-pair="0"] .lecto-orig[data-lecto-block="0"]')).not.toBeNull();
+    expect(box.querySelector('.lecto-tr[data-lecto-tr="1"]')?.textContent).toBe('译文');
+    expect(box.querySelector('p')?.getAttribute('data-lecto-align')).toBe('center');
+    expect(box.querySelector('a[data-lecto-noteref="fn1"]')?.getAttribute('data-lecto-href')).toBe('Text/ch01.xhtml#fn1');
+    const ext = box.querySelector('a[href="https://example.com"]');
+    expect(ext?.getAttribute('target')).toBe('_blank');
+    expect(ext?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(box.querySelector('span[data-lecto-pagebreak="12"]')?.id).toBe('pg12');
+    const img = box.querySelector('img');
+    expect(img?.getAttribute('src')).toBe('/api/v1/books/b1/assets/Images/fig%201.png');
+    expect(img?.getAttribute('loading')).toBe('lazy');
+    expect(img?.getAttribute('decoding')).toBe('async');
+    expect(box.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 100 100');
+    expect(box.querySelector('svg image')?.getAttribute('href')).toBe('/api/v1/books/b1/assets/Images/cover.jpg');
+    expect(box.querySelector('svg clipPath')).not.toBeNull();
+    expect(box.querySelector('math[display="block"] mfrac mi')?.textContent).toBe('a');
+
+    // Strips XSS vectors, publisher styles, and form controls
+    for (const bad of ['<script', '<iframe', '<style', '<form', '<input', '<button', '<animate', '<foreignObject', '<maction', 'onclick', 'onerror', 'onbegin', 'javascript:', 'color:red']) {
+      expect(clean.toLowerCase()).not.toContain(bad.toLowerCase());
+    }
   });
 });

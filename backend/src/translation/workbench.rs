@@ -15,7 +15,7 @@ use crate::llm::{load_ai_workbench_meta, require_global_ai_config, resolve_targe
 use crate::state::AppState;
 use crate::storage::StoredBlock;
 
-use super::{build_batch_context, chapter_block_map, MAX_BLOCKS_PER_BATCH};
+use super::{build_batch_context, MAX_BLOCKS_PER_BATCH};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminProofParagraphDto {
@@ -55,7 +55,7 @@ pub async fn get_book_translation_workbench(
             }));
             continue;
         }
-        let cached = chapter_block_map(&doc, &ch.spine_href);
+        let cached = doc.chapter_block_map(&ch.spine_href);
         let failed = failed_reasons.get(&ch.spine_href);
         let (mut done, mut fail) = (0, 0);
         for (i, hash) in ch.block_hashes.iter().enumerate() {
@@ -110,7 +110,7 @@ pub async fn get_chapter_proof(
     let target_lang = resolve_target_lang(&state.db).await?;
     let source_blocks = state.storage.read_chapter_blocks(&book, &spine_href).await?;
     let doc = state.storage.load_translation_doc(&book, &target_lang).await?;
-    let cached_map = chapter_block_map(&doc, &spine_href);
+    let cached_map = doc.chapter_block_map(&spine_href);
     let failed = state.translation.book_snapshot(&book.id).0.remove(&spine_href);
 
     let paragraphs: Vec<AdminProofParagraphDto> = source_blocks.into_iter().map(|sb| {
@@ -141,7 +141,7 @@ pub async fn retry_chapter_block(
         .unwrap_or_else(|| spine_href.clone());
 
     let doc = state.storage.load_translation_doc(&book, &cfg.target_lang).await?;
-    let cached = chapter_block_map(&doc, &spine_href);
+    let cached = doc.chapter_block_map(&spine_href);
     let translated_by_idx: HashMap<i32, String> = source_blocks.iter()
         .filter_map(|sb| cached.get(&sb.block_index).filter(|st| st.h == sb.source_hash).map(|st| (sb.block_index, st.t.clone())))
         .collect();
