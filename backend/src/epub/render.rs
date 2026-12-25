@@ -1,5 +1,9 @@
-//! Single-pass chapter HTML sanitization, asset URL rewriting, bilingual block
-//! wrapping, footnote extraction, and manifest/asset types.
+//! Single-pass bilingual chapter rendering, asset/link URL rewriting,
+//! footnote extraction, and manifest/asset types.
+//!
+//! Full HTML/SVG/MathML tag & attribute security allowlisting is delegated to
+//! `DOMPurify` on the frontend; this module only strips publisher styling /
+//! `data-*` / inline handlers and dropped subtrees shared with block extraction.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -22,34 +26,9 @@ const SAFE_APP_FONT_MIMES: &[&str] = &[
     "application/font-woff", "application/font-woff2", "application/font-sfnt",
     "application/vnd.ms-fontobject", "application/x-font-ttf", "application/x-font-opentype", "application/x-font-woff",
 ];
-const HTML_TAGS: &[&str] = &[
-    "div", "section", "article", "aside", "header", "footer", "main", "nav", "figure", "figcaption",
-    "h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "pre", "hr", "ul", "ol", "li", "dl", "dt", "dd",
-    "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col", "details", "summary",
-    "a", "span", "em", "strong", "b", "i", "u", "s", "del", "ins", "mark", "small", "sub", "sup",
-    "code", "kbd", "samp", "var", "abbr", "cite", "q", "dfn", "time", "br", "wbr", "ruby", "rt", "rp",
-    "bdi", "bdo", "img", "picture", "source",
-];
-const SVG_TAGS: &[&str] = &[
-    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
-    "text", "tspan", "defs", "clippath", "lineargradient", "radialgradient", "stop", "image", "use", "title", "desc",
-];
-const MATHML_TAGS: &[&str] = &[
-    "math", "mrow", "mi", "mn", "mo", "mtext", "mspace", "ms", "mfrac", "msqrt", "mroot", "msup", "msub",
-    "msubsup", "munder", "mover", "munderover", "mmultiscripts", "mprescripts", "none", "mtable", "mtr",
-    "mtd", "mstyle", "mpadded", "mphantom", "menclose", "mfenced", "semantics",
-];
-const HTML_ATTRS: &[&str] = &["id", "lang", "dir", "title", "alt", "colspan", "rowspan", "start", "reversed", "scope"];
-const SVG_ATTRS: &[&str] = &[
-    "id", "width", "height", "d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "points",
-    "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "transform", "opacity",
-    "fill-opacity", "stroke-opacity", "offset", "stop-color", "stop-opacity", "clip-path", "fill-rule", "text-anchor",
-];
-const MATHML_ATTRS: &[&str] = &[
-    "display", "mathvariant", "mathsize", "stretchy", "symmetric", "maxsize", "minsize", "largeop",
-    "movablelimits", "accent", "accentunder", "lspace", "rspace", "linethickness", "numalign", "denomalign",
-    "bevelled", "open", "close", "separators", "columnalign", "rowalign", "columnlines", "rowlines",
-    "frame", "rowspan", "columnspan", "width", "height", "depth", "notation", "dir", "id",
+const SAFE_DATA_IMAGE_PREFIXES: &[&str] = &[
+    "data:image/png;", "data:image/jpeg;", "data:image/jpg;",
+    "data:image/gif;", "data:image/webp;", "data:image/avif;",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,29 +108,184 @@ fn count_readable_units(texts: &[&str]) -> (usize, &'static str, Vec<usize>) {
     (per_block.iter().sum(), if prefer_cjk { "字" } else { "词" }, per_block)
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ForeignNs { Html, Svg, MathMl }
-
 #[derive(Default)]
-struct SanitizeCtx<'a, 'doc> {
+struct RenderCtx<'a> {
     book_id: &'a str,
     chapter_href: &'a str,
     chapter_dir: String,
     footnote_ids: HashSet<String>,
-    pending_blocks: &'a [(ElementRef<'doc>, TranslatableBlock)],
+    pending_blocks: &'a [(ElementRef<'a>, TranslatableBlock)],
     translations: HashMap<i32, (&'a str, &'a str)>,
     translated_count: usize,
+    out: String,
 }
 
-impl<'a, 'doc> SanitizeCtx<'a, 'doc> {
-    fn take_block(&mut self, el: ElementRef<'doc>) -> Option<&'a TranslatableBlock> {
+impl<'a> RenderCtx<'a> {
+    fn take_block(&mut self, el: ElementRef<'a>) -> Option<&'a TranslatableBlock> {
         let ((block_el, block), rest) = self.pending_blocks.split_first()?;
         (*block_el == el).then(|| { self.pending_blocks = rest; block })
     }
+
+    fn collect_footnotes(&mut self, el: ElementRef<'a>, ids: &mut HashSet<String>, footnotes: &mut HashMap<String, String>) {
+        if is_footnote_el(&el) && let Some(id) = el.value().attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+            if ids.insert(id.into()) {
+                self.out.clear();
+                self.serialize_children(el);
+                let html = self.out.trim();
+                if !html.is_empty() { footnotes.insert(id.into(), html.into()); }
+            }
+            return;
+        }
+        for child in el.children().filter_map(ElementRef::wrap) { self.collect_footnotes(child, ids, footnotes); }
+    }
+
+    fn rewrite_image_src(&self, raw: &str) -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty() { return None; }
+        let l = t.to_ascii_lowercase();
+        if l.starts_with("data:image/") { return SAFE_DATA_IMAGE_PREFIXES.iter().any(|p| l.starts_with(p)).then(|| t.into()); }
+        if l.starts_with("http://") || l.starts_with("https://") { return Some(t.into()); }
+        if l.starts_with("javascript:") || l.starts_with("vbscript:") || l.starts_with("data:") { return None; }
+        let resolved = join_rel_href(&self.chapter_dir, t);
+        let clean = resolved.split('#').next().unwrap_or(&resolved);
+        if clean.is_empty() { return None; }
+        let enc = clean.split('/').filter(|s| !s.is_empty())
+            .map(|seg| utf8_percent_encode(seg, ASSET_ENC).to_string())
+            .collect::<Vec<_>>().join("/");
+        Some(format!("/api/v1/books/{}/assets/{enc}", self.book_id))
+    }
+
+    fn serialize_children(&mut self, parent: ElementRef<'a>) {
+        for child in parent.children() {
+            match child.value() {
+                Node::Text(t) => escape_xml_into(t, &mut self.out),
+                Node::Element(_) => if let Some(el) = ElementRef::wrap(child) { self.serialize_element(el); },
+                _ => {}
+            }
+        }
+    }
+
+    fn write_open_tag(&mut self, el: &ElementRef<'_>, emit: &str, lower: &str) {
+        let _ = write!(self.out, "<{emit}");
+        if is_footnote_el(el) { write_attr("data-lecto-footnote", "1", &mut self.out); }
+        if let Some(a) = extract_safe_align(el) { write_attr("data-lecto-align", a, &mut self.out); }
+        self.serialize_attributes(el, lower);
+    }
+
+    fn write_tr_div(&mut self, idx: i32, tag: &str, has_tr: &str, tr_text: Option<&str>) {
+        let _ = write!(self.out, r#"<div class="lecto-tr" data-lecto-tr="1" data-block-index="{idx}" data-lecto-tag="{tag}" data-has-text="{has_tr}">"#);
+        if let Some(t) = tr_text { escape_xml_into(t, &mut self.out); }
+        self.out.push_str("</div>");
+    }
+
+    fn serialize_element(&mut self, el: ElementRef<'a>) {
+        let tag = el.value().name();
+        let lower = tag.to_ascii_lowercase();
+        if is_dropped_subtree_tag(&lower) || is_hidden_element(&el) { return; }
+        if is_pagebreak_element(&el) {
+            let raw = el.value().attr("title").or_else(|| el.value().attr("aria-label"))
+                .map(str::to_string).unwrap_or_else(|| normalize_whitespace(&el.text().collect::<String>()));
+            let label = normalize_print_page_label(&raw).unwrap_or_default();
+            let id = el.value().attr("id").map(str::trim).filter(|s| !s.is_empty());
+            if !label.is_empty() || id.is_some() {
+                self.out.push_str("<span");
+                write_attr("data-lecto-pagebreak", &label, &mut self.out);
+                if let Some(v) = id { write_attr("id", v, &mut self.out); }
+                self.out.push_str("></span>");
+            }
+            return;
+        }
+
+        let block = self.take_block(el);
+        if !is_safe_ident(tag, false) { self.serialize_children(el); return; }
+
+        if let Some(b) = block {
+            let tr = self.translations.get(&b.block_index).filter(|(h, _)| *h == b.source_hash).map(|(_, t)| *t);
+            let has_tr = if tr.is_some() { self.translated_count += 1; "1" } else { "0" };
+            let (i, h) = (b.block_index, b.source_hash.as_str());
+            let (is_cell, is_child) = (matches!(lower.as_str(), "td" | "th"), matches!(lower.as_str(), "li" | "dt" | "dd" | "figcaption"));
+            if is_cell || is_child {
+                self.write_open_tag(&el, tag, &lower);
+                if is_cell {
+                    let _ = write!(self.out, r#" data-lecto-mount="cell" data-lecto-has-tr="{has_tr}">"#);
+                } else {
+                    let _ = write!(self.out, r#"><div class="lecto-child-pair" data-lecto-pair="{i}" data-lecto-has-tr="{has_tr}">"#);
+                }
+                let _ = write!(self.out, r#"<div class="lecto-orig" data-lecto-block="{i}" data-lecto-hash="{h}" data-lecto-tag="{lower}">"#);
+                self.serialize_children(el);
+                self.out.push_str("</div>");
+                self.write_tr_div(i, &lower, has_tr, tr);
+                if is_child { self.out.push_str("</div>"); }
+                let _ = write!(self.out, "</{tag}>");
+            } else {
+                let _ = write!(self.out, r#"<div class="lecto-pair" data-lecto-pair="{i}" data-lecto-tag="{lower}" data-lecto-has-tr="{has_tr}">"#);
+                let _ = write!(self.out, r#"<div class="lecto-orig" data-lecto-block="{i}" data-lecto-hash="{h}" data-lecto-tag="{lower}">"#);
+                self.write_open_tag(&el, tag, &lower);
+                self.out.push('>');
+                self.serialize_children(el);
+                let _ = write!(self.out, "</{tag}></div>");
+                self.write_tr_div(i, &lower, has_tr, tr);
+                self.out.push_str("</div>");
+            }
+            return;
+        }
+
+        self.write_open_tag(&el, tag, &lower);
+        self.out.push('>');
+        if matches!(lower.as_str(), "area" | "br" | "col" | "hr" | "img" | "param" | "source" | "track" | "wbr") { return; }
+        self.serialize_children(el);
+        let _ = write!(self.out, "</{tag}>");
+    }
+
+    fn serialize_attributes(&mut self, el: &ElementRef<'_>, tag: &str) {
+        for (k, v) in el.value().attrs() {
+            let kl = k.to_ascii_lowercase();
+            if matches!(kl.as_str(), "class" | "style" | "align" | "srcset") || kl.starts_with("data-") || kl.starts_with("on") {
+                continue;
+            }
+            match (tag, kl.as_str()) {
+                ("img" | "source", "src") => if let Some(u) = self.rewrite_image_src(v) { write_attr("src", &u, &mut self.out); },
+                ("image", "href" | "xlink:href") => if let Some(u) = self.rewrite_image_src(v) { write_attr("href", &u, &mut self.out); },
+                ("use", "href" | "xlink:href") => if v.trim().starts_with('#') { write_attr("href", v.trim(), &mut self.out); },
+                ("a", "href") => self.serialize_link_href(el, v),
+                ("a", "target" | "rel") => {}
+                _ if is_safe_ident(k, true) => write_attr(k, v, &mut self.out),
+                _ => {}
+            }
+        }
+        if tag == "img" {
+            self.out.push_str(r#" loading="lazy" decoding="async""#);
+        }
+    }
+
+    fn serialize_link_href(&mut self, el: &ElementRef<'_>, raw: &str) {
+        let t = raw.trim();
+        let l = t.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") {
+            write_attr("href", t, &mut self.out);
+            self.out.push_str(r#" target="_blank" rel="noopener noreferrer""#);
+        } else if !t.is_empty() && !l.starts_with("javascript:") && !l.starts_with("vbscript:") && !l.starts_with("data:") {
+            let (target, frag) = match t.strip_prefix('#') {
+                Some(f) => (format!("{}#{f}", self.chapter_href), Some(f.to_string())),
+                None => {
+                    let res = join_rel_href(&self.chapter_dir, t);
+                    let f = res.split_once('#').map(|(_, f)| f.to_string());
+                    (res, f)
+                }
+            };
+            let same_ch = target.split('#').next().unwrap_or("") == self.chapter_href;
+            let noteref = frag.as_deref().filter(|f| {
+                same_ch && (self.footnote_ids.contains(*f) || has_semantic(el, &["noteref"], &["doc-noteref"]))
+            });
+            write_attr("href", &format!("#{}", frag.as_deref().unwrap_or("")), &mut self.out);
+            write_attr("data-lecto-href", &target, &mut self.out);
+            if let Some(f) = noteref { write_attr("data-lecto-noteref", f, &mut self.out); }
+        }
+    }
 }
 
-/// Sanitize chapter XHTML with strict allowlist, rewrite asset/internal links, extract footnotes,
-/// and emit bilingual wrappers (`data-lecto-block` on `.lecto-orig`) with optional pre-filled translations.
+/// Rewrite chapter asset/internal links, extract footnotes, strip publisher styling & dropped
+/// subtrees, and emit bilingual wrappers (`data-lecto-block` on `.lecto-orig`) with optional translations.
 pub fn render_chapter(html_str: &str, book_id: &str, chapter_href: &str, stored_blocks: Option<&[StoredBlock]>) -> RenderedChapter {
     let doc = Html::parse_document(html_str);
     let chapter_norm = normalize_rel_href(chapter_href);
@@ -160,26 +294,20 @@ pub fn render_chapter(html_str: &str, book_id: &str, chapter_href: &str, stored_
     let blocks = collect_blocks(root);
 
     // Pass 1: discover footnote/endnote elements with IDs so `<a href="#fn1">` gets `data-lecto-noteref`.
-    let (mut footnote_ids, mut footnote_els) = (HashSet::new(), Vec::new());
-    collect_footnotes(root, &mut footnote_ids, &mut footnote_els);
-    let mut footnotes = HashMap::new();
-    for (fid, el) in footnote_els {
-        let mut buf = String::new();
-        let mut fn_ctx = SanitizeCtx { book_id, chapter_href: &chapter_norm, chapter_dir: chapter_dir.clone(), ..Default::default() };
-        serialize_children(el, &mut fn_ctx, &mut buf, ForeignNs::Html);
-        if !buf.trim().is_empty() { footnotes.insert(fid, buf.trim().into()); }
-    }
+    let (mut footnote_ids, mut footnotes) = (HashSet::new(), HashMap::new());
+    let mut fn_ctx = RenderCtx { book_id, chapter_href: &chapter_norm, chapter_dir: chapter_dir.clone(), ..Default::default() };
+    fn_ctx.collect_footnotes(root, &mut footnote_ids, &mut footnotes);
 
-    // Pass 2: serialize chapter body with strict allowlist + single-pass bilingual wrappers.
+    // Pass 2: serialize chapter body with single-pass bilingual wrappers.
     let translations = stored_blocks.unwrap_or_default().iter()
         .filter_map(|b| (!b.t.trim().is_empty()).then_some((b.i, (b.h.as_str(), b.t.trim()))))
         .collect();
-    let mut ctx = SanitizeCtx {
+    let mut ctx = RenderCtx {
         book_id, chapter_href: &chapter_norm, chapter_dir, footnote_ids,
         pending_blocks: &blocks, translations, translated_count: 0,
+        out: String::with_capacity(html_str.len()),
     };
-    let mut html = String::with_capacity(html_str.len());
-    serialize_children(root, &mut ctx, &mut html, ForeignNs::Html);
+    ctx.serialize_children(root);
     debug_assert!(ctx.pending_blocks.is_empty(), "serializer skipped a translatable block");
 
     let texts: Vec<&str> = blocks.iter().map(|(_, b)| b.text.as_str()).collect();
@@ -187,24 +315,23 @@ pub fn render_chapter(html_str: &str, book_id: &str, chapter_href: &str, stored_
     let blocks = blocks.iter().zip(per_block)
         .map(|((_, b), unit_count)| ChapterBlockMeta { block_index: b.block_index, unit_count })
         .collect();
-    RenderedChapter { html, blocks, translated_count: ctx.translated_count, footnotes, total_units, unit }
+    RenderedChapter { html: ctx.out, blocks, translated_count: ctx.translated_count, footnotes, total_units, unit }
 }
 
-/// Sanitize and wrap a chapter with empty translation slots (used by golden fixture tests).
+/// Render and wrap a chapter with empty translation slots (used by golden fixture tests).
 pub fn sanitize_and_annotate_chapter(html_str: &str, book_id: &str, chapter_href: &str) -> RenderedChapter {
     render_chapter(html_str, book_id, chapter_href, None)
 }
 
-fn is_footnote_el(el: &ElementRef<'_>) -> bool {
-    has_semantic(el, &["footnote", "endnote", "rearnote", "note"], &["doc-footnote", "doc-endnote"])
+fn is_safe_ident(s: &str, allow_underscore: bool) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else { return false };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_'))
 }
 
-fn collect_footnotes<'a>(el: ElementRef<'a>, ids: &mut HashSet<String>, out: &mut Vec<(String, ElementRef<'a>)>) {
-    if is_footnote_el(&el) && let Some(id) = el.value().attr("id").map(str::trim).filter(|s| !s.is_empty()) {
-        if ids.insert(id.into()) { out.push((id.into(), el)); }
-        return;
-    }
-    for child in el.children().filter_map(ElementRef::wrap) { collect_footnotes(child, ids, out); }
+fn is_footnote_el(el: &ElementRef<'_>) -> bool {
+    has_semantic(el, &["footnote", "endnote", "rearnote", "note"], &["doc-footnote", "doc-endnote"])
 }
 
 fn extract_safe_align(el: &ElementRef<'_>) -> Option<&'static str> {
@@ -219,172 +346,6 @@ fn extract_safe_align(el: &ElementRef<'_>) -> Option<&'static str> {
             k.trim().eq_ignore_ascii_case("text-align").then(|| parse(v)).flatten()
         })
     })
-}
-
-fn rewrite_image_src(raw: &str, ctx: &SanitizeCtx<'_, '_>) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty() { return None; }
-    let l = t.to_ascii_lowercase();
-    if l.starts_with("data:image/") { return (!l.starts_with("data:image/svg")).then(|| t.into()); }
-    if l.starts_with("http://") || l.starts_with("https://") { return Some(t.into()); }
-    if l.starts_with("javascript:") || l.starts_with("vbscript:") || l.starts_with("data:") { return None; }
-    let resolved = join_rel_href(&ctx.chapter_dir, t);
-    let clean = resolved.split('#').next().unwrap_or(&resolved);
-    if clean.is_empty() { return None; }
-    let enc = clean.split('/').filter(|s| !s.is_empty())
-        .map(|seg| utf8_percent_encode(seg, ASSET_ENC).to_string())
-        .collect::<Vec<_>>().join("/");
-    Some(format!("/api/v1/books/{}/assets/{enc}", ctx.book_id))
-}
-
-fn serialize_children<'doc>(parent: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, ns: ForeignNs) {
-    for child in parent.children() {
-        match child.value() {
-            Node::Text(t) => escape_xml_into(t, out),
-            Node::Element(_) => if let Some(el) = ElementRef::wrap(child) { serialize_element(el, ctx, out, ns); },
-            _ => {}
-        }
-    }
-}
-
-fn write_open_tag(el: &ElementRef<'_>, emit: &str, tag: &str, ns: ForeignNs, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
-    let _ = write!(out, "<{emit}");
-    if is_footnote_el(el) { write_attr("data-lecto-footnote", "1", out); }
-    if ns == ForeignNs::Html && let Some(a) = extract_safe_align(el) { write_attr("data-lecto-align", a, out); }
-    serialize_attributes(el, tag, ns, ctx, out);
-}
-
-fn write_tr_div(idx: i32, tag: &str, has_tr: &str, tr_text: Option<&str>, out: &mut String) {
-    let _ = write!(out, r#"<div class="lecto-tr" data-lecto-tr="1" data-block-index="{idx}" data-lecto-tag="{tag}" data-has-text="{has_tr}">"#);
-    if let Some(t) = tr_text { escape_xml_into(t, out); }
-    out.push_str("</div>");
-}
-
-fn serialize_element<'doc>(el: ElementRef<'doc>, ctx: &mut SanitizeCtx<'_, 'doc>, out: &mut String, ns: ForeignNs) {
-    let tag = el.value().name().to_ascii_lowercase();
-    if is_dropped_subtree_tag(&tag) || is_hidden_element(&el) { return; }
-    if is_pagebreak_element(&el) {
-        let raw = el.value().attr("title").or_else(|| el.value().attr("aria-label"))
-            .map(str::to_string).unwrap_or_else(|| normalize_whitespace(&el.text().collect::<String>()));
-        let label = normalize_print_page_label(&raw).unwrap_or_default();
-        let id = el.value().attr("id").map(str::trim).filter(|s| !s.is_empty());
-        if !label.is_empty() || id.is_some() {
-            out.push_str("<span");
-            write_attr("data-lecto-pagebreak", &label, out);
-            if let Some(v) = id { write_attr("id", v, out); }
-            out.push_str("></span>");
-        }
-        return;
-    }
-    if ns == ForeignNs::MathMl && matches!(tag.as_str(), "annotation" | "annotation-xml") { return; }
-
-    let next_ns = match ns {
-        ForeignNs::Html if tag == "svg" => ForeignNs::Svg,
-        ForeignNs::Html if tag == "math" => ForeignNs::MathMl,
-        other => other,
-    };
-    let allowed = match next_ns {
-        ForeignNs::Html => HTML_TAGS.contains(&tag.as_str()),
-        ForeignNs::Svg => SVG_TAGS.contains(&tag.as_str()),
-        ForeignNs::MathMl => MATHML_TAGS.contains(&tag.as_str()),
-    };
-    let block = ctx.take_block(el);
-    if !allowed { serialize_children(el, ctx, out, ns); return; }
-
-    if let Some(b) = block {
-        let tr = ctx.translations.get(&b.block_index).filter(|(h, _)| *h == b.source_hash).map(|(_, t)| *t);
-        let has_tr = if tr.is_some() { ctx.translated_count += 1; "1" } else { "0" };
-        let (i, h) = (b.block_index, b.source_hash.as_str());
-        let (is_cell, is_child) = (matches!(tag.as_str(), "td" | "th"), matches!(tag.as_str(), "li" | "dt" | "dd" | "figcaption"));
-        if is_cell || is_child {
-            write_open_tag(&el, &tag, &tag, next_ns, ctx, out);
-            if is_cell {
-                let _ = write!(out, r#" data-lecto-mount="cell" data-lecto-has-tr="{has_tr}">"#);
-            } else {
-                let _ = write!(out, r#"><div class="lecto-child-pair" data-lecto-pair="{i}" data-lecto-has-tr="{has_tr}">"#);
-            }
-            let _ = write!(out, r#"<div class="lecto-orig" data-lecto-block="{i}" data-lecto-hash="{h}" data-lecto-tag="{tag}">"#);
-            serialize_children(el, ctx, out, next_ns);
-            out.push_str("</div>");
-            write_tr_div(i, &tag, has_tr, tr, out);
-            if is_child { out.push_str("</div>"); }
-            let _ = write!(out, "</{tag}>");
-        } else {
-            let _ = write!(out, r#"<div class="lecto-pair" data-lecto-pair="{i}" data-lecto-tag="{tag}" data-lecto-has-tr="{has_tr}">"#);
-            let _ = write!(out, r#"<div class="lecto-orig" data-lecto-block="{i}" data-lecto-hash="{h}" data-lecto-tag="{tag}">"#);
-            write_open_tag(&el, &tag, &tag, next_ns, ctx, out);
-            out.push('>');
-            serialize_children(el, ctx, out, next_ns);
-            let _ = write!(out, "</{tag}></div>");
-            write_tr_div(i, &tag, has_tr, tr, out);
-            out.push_str("</div>");
-        }
-        return;
-    }
-
-    let emit = match (next_ns, tag.as_str()) {
-        (ForeignNs::Svg, "clippath") => "clipPath",
-        (ForeignNs::Svg, "lineargradient") => "linearGradient",
-        (ForeignNs::Svg, "radialgradient") => "radialGradient",
-        _ => tag.as_str(),
-    };
-    write_open_tag(&el, emit, &tag, next_ns, ctx, out);
-    out.push('>');
-    if next_ns == ForeignNs::Html && matches!(tag.as_str(), "br" | "hr" | "img" | "source" | "col" | "wbr") { return; }
-    serialize_children(el, ctx, out, next_ns);
-    let _ = write!(out, "</{emit}>");
-}
-
-fn serialize_attributes(el: &ElementRef<'_>, tag: &str, ns: ForeignNs, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
-    for (k, v) in el.value().attrs() {
-        let kl = k.to_ascii_lowercase();
-        match ns {
-            ForeignNs::Svg => match (tag, kl.as_str()) {
-                ("image", "href" | "xlink:href") => if let Some(u) = rewrite_image_src(v, ctx) { write_attr("href", &u, out); },
-                ("use", "href" | "xlink:href") if v.trim().starts_with('#') => write_attr("href", v.trim(), out),
-                (_, "viewbox") => write_attr("viewBox", v, out),
-                (_, "preserveaspectratio") => write_attr("preserveAspectRatio", v, out),
-                (_, a) if SVG_ATTRS.contains(&a) => write_attr(a, v, out),
-                _ => {}
-            },
-            ForeignNs::MathMl if MATHML_ATTRS.contains(&kl.as_str()) => write_attr(&kl, v, out),
-            ForeignNs::Html => match (tag, kl.as_str()) {
-                ("img" | "source", "src") => if let Some(u) = rewrite_image_src(v, ctx) { write_attr("src", &u, out); },
-                ("a", "href") => serialize_link_href(el, v, ctx, out),
-                (_, a) if HTML_ATTRS.contains(&a) => write_attr(a, v, out),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    if ns == ForeignNs::Html && tag == "img" {
-        out.push_str(r#" loading="lazy" decoding="async""#);
-    }
-}
-
-fn serialize_link_href(el: &ElementRef<'_>, raw: &str, ctx: &SanitizeCtx<'_, '_>, out: &mut String) {
-    let t = raw.trim();
-    let l = t.to_ascii_lowercase();
-    if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") {
-        write_attr("href", t, out);
-        out.push_str(r#" target="_blank" rel="noopener noreferrer""#);
-    } else if !t.is_empty() && !l.starts_with("javascript:") && !l.starts_with("vbscript:") && !l.starts_with("data:") {
-        let (target, frag) = match t.strip_prefix('#') {
-            Some(f) => (format!("{}#{f}", ctx.chapter_href), Some(f.to_string())),
-            None => {
-                let res = join_rel_href(&ctx.chapter_dir, t);
-                let f = res.split_once('#').map(|(_, f)| f.to_string());
-                (res, f)
-            }
-        };
-        let same_ch = target.split('#').next().unwrap_or("") == ctx.chapter_href;
-        let noteref = frag.as_deref().filter(|f| {
-            same_ch && (ctx.footnote_ids.contains(*f) || has_semantic(el, &["noteref"], &["doc-noteref"]))
-        });
-        write_attr("href", &format!("#{}", frag.as_deref().unwrap_or("")), out);
-        write_attr("data-lecto-href", &target, out);
-        if let Some(f) = noteref { write_attr("data-lecto-noteref", f, out); }
-    }
 }
 
 fn write_attr(name: &str, val: &str, out: &mut String) {
@@ -405,10 +366,11 @@ mod tests {
           <head><style>body { color: red; }</style><script>alert(1)</script></head>
           <body>
             <span epub:type="pagebreak" role="doc-pagebreak" id="pg12">Page 12</span>
-            <h1 style="text-align: center; color: red" onclick="evil()">Chapter 1</h1>
+            <h1 style="text-align: center; color: red" onclick="evil()" data-lecto-block="99">Chapter 1</h1>
             <p>Read the <a href="#fn1" epub:type="noteref">note</a> and <a href="javascript:alert(2)">bad link</a>.</p>
             <img src="../Images/fig 1.png" onerror="alert(3)" alt="Figure" />
-            <svg viewBox="0 0 100 100"><image xlink:href="../Images/cover.jpg"/><script>evil()</script></svg>
+            <img src="data:image/svg+xml;base64,PHN2Zz4=" alt="bad svg data uri" />
+            <svg viewBox="0 0 100 100"><defs><clipPath id="c1"><rect width="10" height="10"/></clipPath></defs><image xlink:href="../Images/cover.jpg"/><script>evil()</script></svg>
             <iframe src="https://evil.test"></iframe>
             <aside epub:type="footnote" id="fn1"><p>Footnote detail here.</p></aside>
           </body>
@@ -422,13 +384,13 @@ mod tests {
         for b in &extracted {
             assert!(out.html.contains(&format!("data-lecto-block=\"{}\" data-lecto-hash=\"{}\"", b.block_index, b.source_hash)));
         }
-        for banned in ["<script", "<iframe", "onclick", "onerror", "javascript:", "color: red"] {
+        for banned in ["<script", "<iframe", "onclick", "onerror", "javascript:", "color: red", "data-lecto-block=\"99\"", "data:image/svg"] {
             assert!(!out.html.contains(banned), "leaked {banned}");
         }
         for wanted in [
             "data-lecto-pagebreak=\"12\"", "data-lecto-align=\"center\"", "data-lecto-noteref=\"fn1\"",
             "src=\"/api/v1/books/book-1/assets/Images/fig%201.png\"",
-            "href=\"/api/v1/books/book-1/assets/Images/cover.jpg\"", "viewBox=\"0 0 100 100\"",
+            "href=\"/api/v1/books/book-1/assets/Images/cover.jpg\"", "viewBox=\"0 0 100 100\"", "<clipPath",
         ] {
             assert!(out.html.contains(wanted), "missing {wanted}");
         }

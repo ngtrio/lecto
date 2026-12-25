@@ -161,7 +161,7 @@ async fn run_background_job(state: AppState, book: BookRow, cfg: ResolvedAiConfi
             Ok(b) => b,
             Err(e) => { pause_error = Some(format!("读取章节失败（可直接继续）：{e}")); break; }
         };
-        let cached = chapter_block_map(&cur_doc, &ch.spine_href);
+        let cached = cur_doc.chapter_block_map(&ch.spine_href);
         let (mut valid_cached, mut missing) = (HashMap::new(), Vec::new());
         for b in &blocks {
             match cached.get(&b.block_index).filter(|c| c.h == b.source_hash) {
@@ -314,12 +314,8 @@ fn split_into_batches(blocks: Vec<TranslatableBlock>) -> Vec<Vec<TranslatableBlo
     batches
 }
 
-pub(super) fn chapter_block_map<'a>(doc: &'a BookTranslationDoc, href: &str) -> HashMap<i32, &'a StoredBlock> {
-    doc.chapters.get(&normalize_rel_href(href)).map(|list| list.iter().map(|b| (b.i, b)).collect()).unwrap_or_default()
-}
-
 fn count_matched_blocks(doc: &BookTranslationDoc, href: &str, block_hashes: &[String]) -> usize {
-    let cm = chapter_block_map(doc, href);
+    let cm = doc.chapter_block_map(href);
     block_hashes.iter().enumerate().filter(|(i, h)| cm.get(&(*i as i32)).is_some_and(|c| c.h == **h)).count()
 }
 

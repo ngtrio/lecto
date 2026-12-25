@@ -96,7 +96,7 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
 }
 
 /// Tolerant scanner over `<tag ...>` headers in LLM output (survives partial/truncated responses).
-fn scan_open_tags<'a>(cleaned: &'a str, lower: &str, prefix: &str, mut f: impl FnMut(&'a str, usize) -> Option<usize>) {
+fn scan_open_tags(cleaned: &str, lower: &str, prefix: &str, mut f: impl FnMut(&str, usize) -> Option<usize>) {
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find(prefix) {
         let after = pos + rel + prefix.len();

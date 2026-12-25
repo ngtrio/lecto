@@ -79,9 +79,9 @@ impl IntoResponse for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-pub fn require_non_empty<'a>(val: &'a str, msg: &str) -> AppResult<&'a str> {
+pub fn require_non_empty(val: &str, msg: &str) -> AppResult<String> {
     let s = val.trim();
-    if s.is_empty() { Err(AppError::BadRequest(msg.into())) } else { Ok(s) }
+    if s.is_empty() { Err(AppError::BadRequest(msg.into())) } else { Ok(s.into()) }
 }
 
 pub fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {

@@ -144,7 +144,7 @@ pub async fn get_chapter_content(
     let href = require_non_empty(&query.href, "href 不能为空")?;
     let book = load_book(&state.db, &book_id).await?;
     let tr_doc = state.storage.load_translation_doc(&book, &resolve_target_lang(&state.db).await?).await?;
-    Ok(Json(state.storage.read_chapter_content(&book, href, Some(tr_doc)).await?))
+    Ok(Json(state.storage.read_chapter_content(&book, &href, Some(tr_doc)).await?))
 }
 
 pub async fn get_book_asset(
@@ -177,11 +177,11 @@ pub async fn create_highlight(
     };
     let dto = HighlightDto {
         id: Uuid::now_v7().to_string(), book_id,
-        spine_href: require_non_empty(&req.spine_href, "spine_href 不能为空")?.into(),
+        spine_href: require_non_empty(&req.spine_href, "spine_href 不能为空")?,
         chapter_title: req.chapter_title.unwrap_or_default().trim().into(),
-        anchor: require_non_empty(&req.anchor, "anchor 不能为空")?.into(),
+        anchor: require_non_empty(&req.anchor, "anchor 不能为空")?,
         block_index: req.block_index,
-        quoted_text: require_non_empty(&req.quoted_text, "高亮原文不能为空")?.into(),
+        quoted_text: require_non_empty(&req.quoted_text, "高亮原文不能为空")?,
         prefix_context: req.prefix_context.unwrap_or_default(),
         suffix_context: req.suffix_context.unwrap_or_default(),
         color: color.into(), note: req.note.unwrap_or_default().trim().into(), created_at: Utc::now(),
@@ -231,7 +231,7 @@ pub async fn lookup_selection_sse(
     State(state): State<AppState>, AuthUser(_): AuthUser, Path(book_id): Path<String>, Json(req): Json<LookupRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let book = load_book(&state.db, &book_id).await?;
-    let selected = require_non_empty(&req.selected_text, "选中文本不能为空")?.to_string();
+    let selected = require_non_empty(&req.selected_text, "选中文本不能为空")?;
     let cfg = require_global_ai_config(&state.db, &state.config.secret_key).await?;
     let (sentence_context, chapter_title, llm) = (req.sentence_context.trim().to_string(), req.chapter_title.unwrap_or_default(), state.llm);
 

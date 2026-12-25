@@ -52,8 +52,8 @@ pub async fn list_glossary(State(state): State<AppState>, AuthUser(_): AuthUser,
 pub async fn create_glossary_entry(
     State(state): State<AppState>, AdminUser(_): AdminUser, Path(book_id): Path<String>, Json(req): Json<CreateGlossaryRequest>,
 ) -> AppResult<Json<GlossaryEntry>> {
-    let src = require_non_empty(&req.source_term, "原词和译名均不能为空")?.to_string();
-    let tgt = require_non_empty(&req.target_term, "原词和译名均不能为空")?.to_string();
+    let src = require_non_empty(&req.source_term, "原词和译名均不能为空")?;
+    let tgt = require_non_empty(&req.target_term, "原词和译名均不能为空")?;
     let (book, lang) = (load_book(&state.db, &book_id).await?, resolve_target_lang(&state.db).await?);
     let note = req.note.unwrap_or_default().trim().to_string();
     let entry = mutate_book_glossary(&state, &book, &lang, |glossary| {
@@ -68,8 +68,8 @@ pub async fn create_glossary_entry(
 pub async fn update_glossary_entry(
     State(state): State<AppState>, AdminUser(_): AdminUser, Path((book_id, entry_id)): Path<(String, String)>, Json(req): Json<UpdateGlossaryRequest>,
 ) -> AppResult<Json<GlossaryEntry>> {
-    let new_src = req.source_term.as_deref().map(|s| require_non_empty(s, "原词不能为空").map(str::to_string)).transpose()?;
-    let new_tgt = req.target_term.as_deref().map(|s| require_non_empty(s, "译名不能为空").map(str::to_string)).transpose()?;
+    let new_src = req.source_term.as_deref().map(|s| require_non_empty(s, "原词不能为空")).transpose()?;
+    let new_tgt = req.target_term.as_deref().map(|s| require_non_empty(s, "译名不能为空")).transpose()?;
     let new_note = req.note.map(|n| n.trim().to_string());
     let (book, lang) = (load_book(&state.db, &book_id).await?, resolve_target_lang(&state.db).await?);
 
